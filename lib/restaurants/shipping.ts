@@ -13,6 +13,8 @@ export type RestaurantProfile = {
   note: string;
   /** 입금자명. 송장에는 넣지 않고 화면에서만 봅니다. */
   depositor: string;
+  /** 식당 주문에 다르게 적힌 이름(예: 캥맥). 이 이름도 이 식당으로 봅니다. */
+  aliases: string[];
 };
 
 /** 그날 받은 오더 한 줄. */
@@ -21,6 +23,8 @@ export type ShippingOrder = {
   restaurant: string;
   item: string;
   qty: number;
+  /** "restaurant-order"면 입력 탭 식당 주문에서 가져온 줄입니다. 다시 가져오면 바뀝니다. */
+  src?: "restaurant-order";
 };
 
 /** 저장 전에 오더를 정리합니다: 식당·품목이 비었거나 수량이 1~9999 정수가 아니면 뺍니다. */
@@ -37,7 +41,7 @@ export function cleanShippingOrders(input: unknown): ShippingOrder[] {
     let id = text(o.id, 40) || `${out.length + 1}`;
     while (ids.has(id)) id = `${id}-1`;
     ids.add(id);
-    out.push({ id, restaurant, item, qty });
+    out.push(o.src === "restaurant-order" ? { id, restaurant, item, qty, src: o.src } : { id, restaurant, item, qty });
   }
   return out;
 }
@@ -75,6 +79,19 @@ export function cleanZip(value: unknown): string {
 }
 
 /** 저장 전에 식당 목록을 정리합니다: 앞뒤 공백 제거, 빈 이름 제외, 같은 이름(공백 무시)은 처음 것만. */
+export function cleanAliases(input: unknown): string[] {
+  const list = Array.isArray(input) ? input : String(input ?? "").split(/[,，\n]/);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list.slice(0, 20)) {
+    const alias = text(raw, 50);
+    if (!compact(alias) || seen.has(compact(alias))) continue;
+    seen.add(compact(alias));
+    out.push(alias);
+  }
+  return out;
+}
+
 export function cleanRestaurantProfiles(input: unknown): RestaurantProfile[] {
   if (!Array.isArray(input)) return [];
   const seen = new Set<string>();
@@ -92,6 +109,7 @@ export function cleanRestaurantProfiles(input: unknown): RestaurantProfile[] {
       zip: cleanZip(item.zip),
       note: text(item.note, 100),
       depositor: text(item.depositor, 50),
+      aliases: cleanAliases(item.aliases).filter((a) => compact(a) !== key),
     });
   }
   return out;
@@ -102,7 +120,11 @@ export function findRestaurant(
   name: string,
 ): RestaurantProfile | undefined {
   const key = compact(name);
-  return profiles.find((p) => compact(p.name) === key);
+  if (!key) return undefined;
+  return (
+    profiles.find((p) => compact(p.name) === key) ??
+    profiles.find((p) => p.aliases.some((a) => compact(a) === key))
+  );
 }
 
 /** 송장을 만들기 전에 채워야 할 칸. 빈 배열이면 바로 내려받을 수 있습니다. */
@@ -166,7 +188,7 @@ export function shippingFileName(date: Date): string {
 }
 
 /** 머리글 이름으로 칸을 찾습니다. 구글 시트 "가게리스트"와 대한 양식 머리글을 모두 받습니다. */
-const IMPORT_COLUMNS: Record<keyof RestaurantProfile, string[]> = {
+const IMPORT_COLUMNS: Record<Exclude<keyof RestaurantProfile, "aliases">, string[]> = {
   name: ["받는분성명", "식당", "식당이름", "상호"],
   phone: ["받는분전화번호", "전화번호", "연락처"],
   address: ["받는분주소(전체,분할)", "받는분주소", "주소"],
@@ -183,12 +205,12 @@ export function profilesFromMatrix(matrix: unknown[][]): RestaurantProfile[] {
   if (headerIdx < 0) return [];
   const header = (matrix[headerIdx] ?? []).map(compact);
   const col = Object.fromEntries(
-    (Object.keys(IMPORT_COLUMNS) as (keyof RestaurantProfile)[]).map((field) => [
+    (Object.keys(IMPORT_COLUMNS) as (keyof typeof IMPORT_COLUMNS)[]).map((field) => [
       field,
       header.findIndex((h) => IMPORT_COLUMNS[field].includes(h)),
     ]),
-  ) as Record<keyof RestaurantProfile, number>;
-  const pick = (row: unknown[], field: keyof RestaurantProfile) =>
+  ) as Record<keyof typeof IMPORT_COLUMNS, number>;
+  const pick = (row: unknown[], field: keyof typeof IMPORT_COLUMNS) =>
     col[field] >= 0 ? row[col[field]] : "";
   return cleanRestaurantProfiles(
     matrix.slice(headerIdx + 1).map((row) => ({
@@ -198,6 +220,7 @@ export function profilesFromMatrix(matrix: unknown[][]): RestaurantProfile[] {
       zip: pick(row ?? [], "zip"),
       note: pick(row ?? [], "note"),
       depositor: pick(row ?? [], "depositor"),
+      aliases: [],
     })),
   );
 }
@@ -232,6 +255,88 @@ export function mergeProfiles(
     for (const field of ["phone", "address", "zip", "note", "depositor"] as const) {
       if (next[field]) existing[field] = next[field];
     }
+    existing.aliases = cleanAliases([...existing.aliases, ...next.aliases]);
   }
   return out;
+}
+
+/** 입력 탭 식당 주문 한 줄(저장본): 품목·용량·개수·식당 이름. */
+export type RestaurantOrderLine = { product: string; size: string; qty: number; memo: string };
+
+function grams(size: string): number {
+  const m = /^(\d+(?:\.\d+)?)\s*(kg|g)$/i.exec(size.trim());
+  if (!m) return 0;
+  return Math.round(Number(m[1]) * (m[2].toLowerCase() === "kg" ? 1000 : 1));
+}
+
+function weightLabel(g: number): string {
+  if (g < 1000) return `${g}g`;
+  const kg = Math.round((g / 1000) * 100) / 100;
+  return `${kg}kg`;
+}
+
+/**
+ * 식당 주문을 송장 줄로 바꿉니다. 식당·품목마다 무게를 합쳐 한 상자로 봅니다
+ * (육회 1kg × 4 → 육회 4kg × 1). 식당 이름은 등록한 거래처 이름(다른 이름 포함)으로 맞춥니다.
+ */
+export function shippingFromRestaurantOrders(
+  lines: readonly RestaurantOrderLine[],
+  profiles: readonly RestaurantProfile[],
+): { orders: ShippingOrder[]; unmatched: string[]; noName: number } {
+  const groups = new Map<string, { restaurant: string; product: string; g: number; size: string; qty: number }>();
+  const unmatched: string[] = [];
+  let noName = 0;
+  for (const line of lines) {
+    if (!(line.qty > 0)) continue;
+    const memo = line.memo.trim();
+    if (!memo) {
+      noName += 1;
+      continue;
+    }
+    const profile = findRestaurant(profiles, memo);
+    if (!profile && !unmatched.some((u) => compact(u) === compact(memo))) unmatched.push(memo);
+    const restaurant = profile?.name ?? memo;
+    const g = grams(line.size);
+    const key = g ? `${compact(restaurant)}|${compact(line.product)}` : `${compact(restaurant)}|${compact(line.product)}|${compact(line.size)}`;
+    const prev = groups.get(key);
+    if (prev) {
+      prev.g += g * line.qty;
+      prev.qty += line.qty;
+    } else {
+      groups.set(key, { restaurant, product: line.product.trim(), g: g * line.qty, size: line.size.trim(), qty: line.qty });
+    }
+  }
+  const orders = [...groups.values()].map((x) => {
+    const item = x.g ? `${x.product} ${weightLabel(x.g)}` : `${x.product} ${x.size}`.trim();
+    return {
+      id: `ro-${compact(x.restaurant)}-${compact(item)}`,
+      restaurant: x.restaurant,
+      item,
+      qty: x.g ? 1 : x.qty,
+      src: "restaurant-order" as const,
+    };
+  });
+  return { orders, unmatched, noName };
+}
+
+const orderSig = (list: readonly ShippingOrder[]) =>
+  list
+    .map((o) => `${compact(o.restaurant)}|${compact(o.item)}|${o.qty}`)
+    .sort()
+    .join("\n");
+
+/** 송장에 들어 있는 "식당 주문에서 가져온 줄"이 지금 식당 주문과 같은지. */
+export function restaurantOrdersInSync(
+  current: readonly ShippingOrder[],
+  converted: readonly ShippingOrder[],
+): boolean {
+  return orderSig(current.filter((o) => o.src === "restaurant-order")) === orderSig(converted);
+}
+
+/** 가져오기: 전에 가져온 줄은 빼고 새로 바꾼 줄을 넣습니다. 직접 넣은 줄은 그대로 둡니다. */
+export function applyRestaurantOrders(
+  current: readonly ShippingOrder[],
+  converted: readonly ShippingOrder[],
+): ShippingOrder[] {
+  return [...current.filter((o) => o.src !== "restaurant-order"), ...converted];
 }

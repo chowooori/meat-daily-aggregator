@@ -1,7 +1,12 @@
 import * as XLSX from "xlsx";
 import { describe, expect, it } from "vitest";
 import {
+  applyRestaurantOrders,
   buildShippingRows,
+  cleanAliases,
+  findRestaurant,
+  restaurantOrdersInSync,
+  shippingFromRestaurantOrders,
   buildShippingWorkbook,
   cleanRestaurantProfiles,
   cleanZip,
@@ -19,6 +24,7 @@ const kingmac: RestaurantProfile = {
   zip: "53043",
   note: "사시미는 덩어리",
   depositor: "",
+  aliases: [],
 };
 const golden: RestaurantProfile = {
   name: "골든비프",
@@ -27,6 +33,7 @@ const golden: RestaurantProfile = {
   zip: "07013",
   note: "",
   depositor: "",
+  aliases: [],
 };
 
 describe("restaurant shipping labels", () => {
@@ -92,5 +99,50 @@ describe("restaurant shipping labels", () => {
     expect(cleanRestaurantProfiles([{ name: " 킹맥 " }, { name: "킹 맥" }, { name: "" }])).toHaveLength(1);
     expect(missingFields({ ...kingmac, address: "", zip: "" })).toEqual(["주소", "우편번호"]);
     expect(missingFields(undefined)).toEqual(["식당 등록"]);
+  });
+});
+
+describe("restaurant orders → shipping lines", () => {
+  const profiles: RestaurantProfile[] = [
+    { ...golden },
+    { ...kingmac, aliases: ["캥맥"] },
+    { name: "스시므라", phone: "010-8234-5709", address: "경상북도 구미시 인동38길 5-9", zip: "39449", note: "", depositor: "", aliases: [] },
+  ];
+  const lines = [
+    { product: "육회", size: "1kg", qty: 4, memo: "골든비프" },
+    { product: "육회", size: "1kg", qty: 4, memo: "캥맥" },
+    { product: "육사시미 덩어리", size: "1kg", qty: 1, memo: "캥맥" },
+    { product: "육사시미 덩어리", size: "1kg", qty: 2, memo: "스시므라 구미" },
+    { product: "육회", size: "500g", qty: 1, memo: "" },
+  ];
+
+  it("adds up weight per restaurant and product, using the registered name", () => {
+    const { orders, unmatched, noName } = shippingFromRestaurantOrders(lines, profiles);
+    expect(orders.map((o) => [o.restaurant, o.item, o.qty])).toEqual([
+      ["골든비프", "육회 4kg", 1],
+      ["킹맥", "육회 4kg", 1],
+      ["킹맥", "육사시미 덩어리 1kg", 1],
+      ["스시므라 구미", "육사시미 덩어리 2kg", 1],
+    ]);
+    expect(unmatched).toEqual(["스시므라 구미"]);
+    expect(noName).toBe(1);
+  });
+
+  it("re-import replaces imported lines and keeps hand-entered ones", () => {
+    const first = shippingFromRestaurantOrders(lines.slice(0, 2), profiles).orders;
+    const hand = { id: "h", restaurant: "스시므라", item: "육회 2kg", qty: 1 };
+    const current = applyRestaurantOrders([hand], first);
+    expect(restaurantOrdersInSync(current, first)).toBe(true);
+    const changed = shippingFromRestaurantOrders(
+      [{ product: "육회", size: "1kg", qty: 5, memo: "골든비프" }],
+      profiles,
+    ).orders;
+    expect(restaurantOrdersInSync(current, changed)).toBe(false);
+    expect(applyRestaurantOrders(current, changed).map((o) => o.item)).toEqual(["육회 2kg", "육회 5kg"]);
+  });
+
+  it("finds a restaurant by its other name", () => {
+    expect(findRestaurant(profiles, "캥 맥")?.name).toBe("킹맥");
+    expect(cleanAliases("캥맥, 킹맥집,,캥맥")).toEqual(["캥맥", "킹맥집"]);
   });
 });

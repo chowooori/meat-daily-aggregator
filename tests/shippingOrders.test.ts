@@ -18,7 +18,7 @@ function memoryDb() {
   const client = {
     from(name: string) {
       const table = tables[name];
-      let filters: Array<(r: Row) => boolean> = [];
+      const filters: Array<(r: Row) => boolean> = [];
       let sort: [string, boolean] | null = null;
       let max = Infinity;
       let mode: "select" | "update" | "delete" = "select";

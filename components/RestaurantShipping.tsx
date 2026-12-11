@@ -3,13 +3,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as XLSX from "xlsx";
 import {
+  applyRestaurantOrders,
   buildShippingWorkbook,
+  cleanAliases,
   findRestaurant,
   ITEM_PRESETS,
   mergeProfiles,
   missingFields,
   profilesFromWorkbook,
+  restaurantOrdersInSync,
   shippingFileName,
+  shippingFromRestaurantOrders,
+  type RestaurantOrderLine,
   type RestaurantProfile,
   type ShippingOrder,
 } from "@/lib/restaurants/shipping";
@@ -21,14 +26,31 @@ import {
   postShippingOrders,
 } from "@/lib/supabase/saveProduction";
 
-const EMPTY: RestaurantProfile = { name: "", phone: "", address: "", zip: "", note: "", depositor: "" };
+const EMPTY: RestaurantProfile = {
+  name: "",
+  phone: "",
+  address: "",
+  zip: "",
+  note: "",
+  depositor: "",
+  aliases: [],
+};
+
 /** 식당 송장 탭: 그날 오더를 받아 택배 양식 엑셀로 내려받고, 거래처 식당 정보를 관리합니다. */
 export function RestaurantShipping({
   reportDateStr,
   onPickDate,
+  restaurantOrders,
+  restaurantOrdersDirty,
+  onProfilesSaved,
 }: {
   reportDateStr: string;
   onPickDate: (date: string) => void;
+  /** 입력 탭 식당 주문(이 날짜 저장본). */
+  restaurantOrders: RestaurantOrderLine[];
+  /** 입력 탭 식당 주문에 저장 안 한 변경이 있는지. */
+  restaurantOrdersDirty: boolean;
+  onProfilesSaved: (list: RestaurantProfile[]) => void;
 }) {
   const [restaurants, setRestaurants] = useState<RestaurantProfile[]>([]);
   const [loadError, setLoadError] = useState("");
@@ -40,18 +62,43 @@ export function RestaurantShipping({
     let cancelled = false;
     void fetchRestaurantProfiles().then((res) => {
       if (cancelled) return;
-      if (res.ok) setRestaurants(res.restaurants);
+      if (res.ok) {
+        setRestaurants(res.restaurants);
+        onProfilesSaved(res.restaurants);
+      }
       else setLoadError(res.error);
       setLoaded(true);
     });
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** 식당 주문에 다르게 적힌 이름을 등록한 거래처의 "다른 이름"으로 바로 저장합니다. */
+  const addAlias = async (alias: string, target: string) => {
+    const apply = (list: RestaurantProfile[]) =>
+      list.map((p) => (p.name === target ? { ...p, aliases: cleanAliases([...p.aliases, alias]) } : p));
+    const saved = await postRestaurantProfiles(apply(restaurants));
+    if (!saved.ok) {
+      window.alert(`저장하지 못했습니다. ${saved.error}`);
+      return;
+    }
+    setRestaurants(saved.restaurants);
+    onProfilesSaved(saved.restaurants);
+    if (draft) setDraft(apply(draft));
+  };
 
   return (
     <>
-      <OrderBoard reportDateStr={reportDateStr} restaurants={draft ?? restaurants} onPickDate={onPickDate} />
+      <OrderBoard
+        reportDateStr={reportDateStr}
+        restaurants={draft ?? restaurants}
+        onPickDate={onPickDate}
+        restaurantOrders={restaurantOrders}
+        restaurantOrdersDirty={restaurantOrdersDirty}
+        onAlias={(alias, target) => void addAlias(alias, target)}
+      />
       <RestaurantManager
         restaurants={restaurants}
         draft={draft}
@@ -60,6 +107,7 @@ export function RestaurantShipping({
         loadError={loadError}
         onSaved={(list) => {
           setRestaurants(list);
+          onProfilesSaved(list);
           setLoadError("");
         }}
       />
@@ -85,10 +133,16 @@ function OrderBoard({
   reportDateStr,
   restaurants,
   onPickDate,
+  restaurantOrders,
+  restaurantOrdersDirty,
+  onAlias,
 }: {
   reportDateStr: string;
   restaurants: RestaurantProfile[];
   onPickDate: (date: string) => void;
+  restaurantOrders: RestaurantOrderLine[];
+  restaurantOrdersDirty: boolean;
+  onAlias: (alias: string, target: string) => void;
 }) {
   const [orders, setOrders] = useState<ShippingOrder[]>([]);
   const [loading, setLoading] = useState(true);
@@ -228,6 +282,13 @@ function OrderBoard({
     XLSX.writeFile(buildShippingWorkbook(orders, restaurants), shippingFileName(new Date(y, m - 1, d)));
   };
 
+  const converted = useMemo(
+    () => shippingFromRestaurantOrders(restaurantOrders, restaurants),
+    [restaurantOrders, restaurants],
+  );
+  const imported = orders.filter((o) => o.src === "restaurant-order");
+  const inSync = restaurantOrdersInSync(orders, converted.orders);
+
   const listId = "shipping-restaurant-names";
   const itemListId = "shipping-item-presets";
   const otherDates = dates.filter((d) => d.date !== reportDateStr).slice(0, 14);
@@ -244,6 +305,61 @@ function OrderBoard({
         위의 생산일자 기준으로 저장됩니다. 넣고 고치고 지울 때마다 바로 서버에 저장되어 다른 PC에서도
         같은 오더가 보입니다. 등록해 둔 전화번호·주소·우편번호·주의사항은 송장에 자동으로 들어갑니다.
       </p>
+
+      {!loading && restaurantOrdersDirty && (
+        <p className="caption" style={{ margin: "0 0 8px" }}>
+          입력 탭 식당 주문에 저장 안 한 변경이 있습니다. 입력 탭에서 저장해야 여기로 가져올 수 있습니다.
+        </p>
+      )}
+      {!loading && (converted.orders.length > 0 || imported.length > 0) &&
+        (inSync ? (
+          <p className="caption" style={{ margin: "0 0 12px" }}>
+            ✓ 입력 탭 식당 주문 {converted.orders.length}줄과 맞춰져 있습니다.
+          </p>
+        ) : (
+          <div className="import-box">
+            <p style={{ margin: 0 }}>
+              <strong>
+                {converted.orders.length
+                  ? `입력 탭 식당 주문에서 송장 ${converted.orders.length}줄을 가져올 수 있습니다.`
+                  : `입력 탭 식당 주문이 비었는데, 전에 가져온 줄 ${imported.length}개가 남아 있습니다.`}
+              </strong>{" "}
+              <span className="caption">
+                식당·품목별로 무게를 합쳐 한 상자로 넣습니다 (육회 1kg × 4 → 육회 4kg × 1). 직접 넣은 줄은 그대로
+                둡니다.
+                {converted.noName ? ` 식당 이름이 없는 ${converted.noName}줄은 뺍니다.` : ""}
+              </span>
+            </p>
+            {converted.unmatched.map((name) => (
+              <label key={name} className="manual-form" style={{ marginTop: 8 }}>
+                <span className="status-error">&quot;{name}&quot;은(는) 등록한 거래처 중 어디인가요?</span>
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (e.target.value) onAlias(name, e.target.value);
+                  }}
+                >
+                  <option value="">거래처 고르기</option>
+                  {restaurants.map((r) => (
+                    <option key={r.name} value={r.name}>
+                      {r.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ))}
+            <div className="actions" style={{ marginTop: 8 }}>
+              <button
+                type="button"
+                className="primary-button"
+                style={{ marginTop: 0 }}
+                onClick={() => change((list) => applyRestaurantOrders(list, converted.orders))}
+              >
+                {converted.orders.length ? (imported.length ? "다시 가져오기" : "가져오기") : "가져온 줄 지우기"}
+              </button>
+            </div>
+          </div>
+        ))}
 
       {otherDates.length > 0 && (
         <div className="chip-row" aria-label="오더가 있는 다른 날짜" style={{ margin: "0 0 12px" }}>
@@ -365,7 +481,8 @@ function OrderBoard({
                     setEditingId(o.id);
                   }}
                 >
-                  <strong>{o.restaurant}</strong> {o.item} × {o.qty}
+                  <strong>{p?.name ?? o.restaurant}</strong> {o.item} × {o.qty}
+                  {o.src === "restaurant-order" ? <span className="caption"> · 식당 주문</span> : null}
                   {p?.note ? <span className="note-text"> · {p.note}</span> : null}
                   {p?.depositor ? <span className="caption"> · 입금자 {p.depositor}</span> : null}
                 </button>
@@ -448,6 +565,7 @@ function RestaurantManager({
   onSaved: (list: RestaurantProfile[]) => void;
 }) {
   const [form, setForm] = useState<RestaurantProfile>(EMPTY);
+  const [aliasText, setAliasText] = useState("");
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
@@ -460,6 +578,7 @@ function RestaurantManager({
 
   const resetForm = () => {
     setForm(EMPTY);
+    setAliasText("");
     setEditingIndex(null);
   };
 
@@ -470,7 +589,7 @@ function RestaurantManager({
       setMessage(`"${name}"은(는) 이미 목록에 있습니다. 목록에서 눌러 고치세요.`);
       return;
     }
-    const item = { ...form, name };
+    const item = { ...form, name, aliases: cleanAliases(aliasText) };
     setDraft(editingIndex === null ? [...list, item] : list.map((r, idx) => (idx === editingIndex ? item : r)));
     setMessage("");
     resetForm();
@@ -557,6 +676,14 @@ function RestaurantManager({
         </label>
         {field("note", "주의사항 (예: 얼음팩 많이)")}
         {field("depositor", "입금자명")}
+        <label className="manual-memo">
+          <span className="sr-only">다른 이름</span>
+          <input
+            value={aliasText}
+            placeholder="다른 이름 (예: 캥맥, 쉼표로 구분)"
+            onChange={(e) => setAliasText(e.target.value)}
+          />
+        </label>
         <button type="submit" className="primary-button" style={{ marginTop: 0 }} disabled={!form.name.trim()}>
           {editingIndex === null ? "추가" : "고치기"}
         </button>
@@ -604,6 +731,7 @@ function RestaurantManager({
                   aria-label={`${r.name} 고치기`}
                   onClick={() => {
                     setForm(r);
+                    setAliasText(r.aliases.join(", "));
                     setEditingIndex(idx);
                   }}
                 >
@@ -614,6 +742,7 @@ function RestaurantManager({
                   </span>
                   {r.note ? <span className="note-text"> · {r.note}</span> : null}
                   {r.depositor ? <span className="caption"> · 입금자 {r.depositor}</span> : null}
+                  {r.aliases.length ? <span className="caption"> · 다른 이름 {r.aliases.join(", ")}</span> : null}
                   {missing.length ? <span className="status-error"> · {missing.join("·")} 없음</span> : null}
                 </button>
                 <button

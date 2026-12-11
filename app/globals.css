@@ -997,3 +997,11 @@ table.worksheet td.num.zero {
 .wide-field {
   flex-basis: 100%;
 }
+
+.import-box {
+  margin: 0 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--primary);
+  border-radius: 12px;
+  background: var(--primary-soft);
+}

@@ -45,6 +45,7 @@ import { productionRows } from "@/lib/aggregator/summary";
 import {
   buildProductionRows,
   fetchRestaurantNames,
+  fetchRestaurantProfiles,
   fetchSavedRounds,
   fetchWatchBusinesses,
   saveProductionJob,
@@ -60,6 +61,7 @@ import {
 import { ManualEntry, REFUND_COPY, RESTAURANT_COPY } from "./ManualEntry";
 import { ProductionTable, type QtyColumn } from "./ProductionTable";
 import { RestaurantShipping } from "./RestaurantShipping";
+import { findRestaurant, type RestaurantProfile } from "@/lib/restaurants/shipping";
 import { WatchBusinessManager } from "./WatchBusinessManager";
 
 function todayInputValue(): string {
@@ -143,6 +145,7 @@ export function AggregatorApp() {
   const [manualSaving, setManualSaving] = useState(false);
   const [manualNote, setManualNote] = useState("");
   const [savedRestaurants, setSavedRestaurants] = useState<string[]>([]);
+  const [profiles, setProfiles] = useState<RestaurantProfile[]>([]);
   const [watchBusinesses, setWatchBusinesses] = useState<WatchBusiness[]>([...WATCH_BUSINESSES]);
 
   useEffect(() => {
@@ -160,6 +163,16 @@ export function AggregatorApp() {
   const [refundSaving, setRefundSaving] = useState(false);
   const [refundNote, setRefundNote] = useState("");
   const refundKeepRef = useRef<{ date: string; dirty: boolean }>({ date: "", dirty: false });
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchRestaurantProfiles().then((res) => {
+      if (!cancelled && res.ok) setProfiles(res.restaurants);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -298,13 +311,14 @@ export function AggregatorApp() {
     refundKeepRef.current = { date: reportDateStr, dirty: refundDirty };
   }, [reportDateStr, refundDirty]);
 
+  // 식당 이름 추천: 등록한 거래처가 먼저, 그다음 예전에 쓴 이름 중 거래처(다른 이름 포함)에 없는 것.
   const restaurantNames = useMemo(() => {
-    const names = [...savedRestaurants];
-    for (const line of manualLines) {
-      if (line.memo && !names.includes(line.memo)) names.push(line.memo);
+    const names = profiles.map((p) => p.name);
+    for (const name of [...savedRestaurants, ...manualLines.map((l) => l.memo)]) {
+      if (name && !names.includes(name) && !findRestaurant(profiles, name)) names.push(name);
     }
     return names;
-  }, [savedRestaurants, manualLines]);
+  }, [profiles, savedRestaurants, manualLines]);
 
   useEffect(() => {
     manualKeepRef.current = { date: reportDateStr, dirty: manualDirty };
@@ -1064,7 +1078,13 @@ export function AggregatorApp() {
         </>
       )}
 
-      {view === "shipping" && <RestaurantShipping reportDateStr={reportDateStr} onPickDate={requestDateChange} />}
+      {view === "shipping" && <RestaurantShipping
+          reportDateStr={reportDateStr}
+          onPickDate={requestDateChange}
+          restaurantOrders={savedManual}
+          restaurantOrdersDirty={manualDirty}
+          onProfilesSaved={setProfiles}
+        />}
 
       {view === "settings" && (
         <WatchBusinessManager businesses={watchBusinesses} onSaved={setWatchBusinesses} />

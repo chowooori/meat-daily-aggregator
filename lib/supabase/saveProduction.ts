@@ -499,6 +499,7 @@ export async function loadRestaurantProfiles(
         zip: row.payload?.["우편번호"],
         note: row.payload?.["주의사항"],
         depositor: row.payload?.["입금자명"],
+        aliases: row.payload?.["다른이름"],
       })),
     ),
   };
@@ -537,6 +538,7 @@ export async function saveRestaurantProfiles(
         우편번호: r.zip,
         주의사항: r.note,
         입금자명: r.depositor,
+        다른이름: r.aliases.join(", "),
       },
     })),
   });
@@ -622,6 +624,7 @@ export async function loadShippingOrders(
         restaurant: row.payload?.["식당"],
         item: row.payload?.["품목"],
         qty: row.payload?.["수량"],
+        src: row.payload?.["출처"] === "식당주문" ? "restaurant-order" : undefined,
       })),
     ),
   };
@@ -671,7 +674,13 @@ export async function saveShippingOrders(
       round_2: null,
       round_3: null,
       qty_total: o.qty,
-      payload: { id: o.id, 식당: o.restaurant, 품목: o.item, 수량: o.qty },
+      payload: {
+        id: o.id,
+        식당: o.restaurant,
+        품목: o.item,
+        수량: o.qty,
+        출처: o.src === "restaurant-order" ? "식당주문" : "직접",
+      },
     })),
   });
   if (!saved.ok || !saved.jobId) return { ok: false, error: saved.error ?? "저장하지 못했습니다." };
