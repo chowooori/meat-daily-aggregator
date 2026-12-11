@@ -59,6 +59,7 @@ import {
 } from "./FileDropMulti";
 import { ManualEntry, REFUND_COPY, RESTAURANT_COPY } from "./ManualEntry";
 import { ProductionTable, type QtyColumn } from "./ProductionTable";
+import { RestaurantShipping } from "./RestaurantShipping";
 import { WatchBusinessManager } from "./WatchBusinessManager";
 
 function todayInputValue(): string {
@@ -117,6 +118,7 @@ function hhmm(iso: string): string {
 const VIEWS = [
   { key: "input", label: "입력" },
   { key: "result", label: "결과·공유" },
+  { key: "shipping", label: "식당 송장" },
   { key: "settings", label: "설정" },
 ] as const;
 
@@ -1061,6 +1063,8 @@ export function AggregatorApp() {
           )}
         </>
       )}
+
+      {view === "shipping" && <RestaurantShipping reportDateStr={reportDateStr} />}
 
       {view === "settings" && (
         <WatchBusinessManager businesses={watchBusinesses} onSaved={setWatchBusinesses} />

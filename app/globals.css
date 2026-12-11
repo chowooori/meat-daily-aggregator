@@ -963,3 +963,37 @@ table.worksheet td.num.zero {
 .bundle-toggle .caption {
   margin-left: auto;
 }
+
+/* 식당 송장 */
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.chip {
+  border: 1px solid #cfd5df;
+  border-radius: 999px;
+  padding: 0.3rem 0.75rem;
+  background: #fff;
+  color: var(--text);
+  font-size: 0.85rem;
+  cursor: pointer;
+}
+
+.chip:hover,
+.chip.is-active {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.note-text {
+  color: var(--warn);
+  font-weight: 650;
+}
+
+.wide-field {
+  flex-basis: 100%;
+}

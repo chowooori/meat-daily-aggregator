@@ -1,0 +1,218 @@
+/** 식당 송장: 거래처 식당 정보를 등록해 두고, 그날 오더를 택배 양식(대한 양식) 엑셀로 만듭니다. */
+
+import * as XLSX from "xlsx";
+
+/** 등록해 두는 거래처 식당 한 곳. */
+export type RestaurantProfile = {
+  /** 받는분성명으로 들어가는 식당 이름. */
+  name: string;
+  phone: string;
+  address: string;
+  zip: string;
+  /** 주의사항. 송장의 배송메세지1에 들어갑니다. */
+  note: string;
+  /** 입금자명. 송장에는 넣지 않고 화면에서만 봅니다. */
+  depositor: string;
+};
+
+/** 그날 받은 오더 한 줄. */
+export type ShippingOrder = {
+  id: string;
+  restaurant: string;
+  item: string;
+  qty: number;
+};
+
+/** 자주 나가는 품목. 목록에 없으면 직접 적습니다. */
+export const ITEM_PRESETS: readonly string[] = [
+  "육회 2kg",
+  "육회 4kg",
+  "육회 7kg",
+  "육사시미 덩어리 1kg",
+  "육사시미 덩어리 2kg",
+  "육사시미 덩어리 5kg",
+];
+
+/** 택배 양식(대한 양식) 칸 순서. */
+export const SHIPPING_HEADERS = [
+  "받는분성명",
+  "내품명",
+  "내품수량",
+  "받는분전화번호",
+  "받는분주소(전체, 분할)",
+  "받는분우편번호",
+  "배송메세지1",
+  "발송업체명",
+  "업체요청 메시지",
+] as const;
+
+const compact = (text: unknown) => String(text ?? "").replace(/\s+/g, "");
+const text = (value: unknown, max: number) => String(value ?? "").trim().slice(0, max);
+
+/** 우편번호는 숫자만 남기고, 엑셀이 앞자리 0을 떼어 4자리가 되었으면 다시 붙입니다. */
+export function cleanZip(value: unknown): string {
+  const digits = String(value ?? "").replace(/\D/g, "").slice(0, 5);
+  return digits.length === 4 ? `0${digits}` : digits;
+}
+
+/** 저장 전에 식당 목록을 정리합니다: 앞뒤 공백 제거, 빈 이름 제외, 같은 이름(공백 무시)은 처음 것만. */
+export function cleanRestaurantProfiles(input: unknown): RestaurantProfile[] {
+  if (!Array.isArray(input)) return [];
+  const seen = new Set<string>();
+  const out: RestaurantProfile[] = [];
+  for (const raw of input.slice(0, 500)) {
+    const item = (raw ?? {}) as Partial<Record<keyof RestaurantProfile, unknown>>;
+    const name = text(item.name, 50);
+    const key = compact(name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      name,
+      phone: text(item.phone, 30),
+      address: text(item.address, 200),
+      zip: cleanZip(item.zip),
+      note: text(item.note, 100),
+      depositor: text(item.depositor, 50),
+    });
+  }
+  return out;
+}
+
+export function findRestaurant(
+  profiles: readonly RestaurantProfile[],
+  name: string,
+): RestaurantProfile | undefined {
+  const key = compact(name);
+  return profiles.find((p) => compact(p.name) === key);
+}
+
+/** 송장을 만들기 전에 채워야 할 칸. 빈 배열이면 바로 내려받을 수 있습니다. */
+export function missingFields(profile: RestaurantProfile | undefined): string[] {
+  if (!profile) return ["식당 등록"];
+  const missing: string[] = [];
+  if (!profile.phone) missing.push("전화번호");
+  if (!profile.address) missing.push("주소");
+  if (!profile.zip) missing.push("우편번호");
+  return missing;
+}
+
+/** 오더를 택배 양식 줄로 바꿉니다. 오더 순서를 지키고, 같은 식당·같은 품목은 수량을 합칩니다. */
+export function buildShippingRows(
+  orders: readonly ShippingOrder[],
+  profiles: readonly RestaurantProfile[],
+): (string | number)[][] {
+  const merged = new Map<string, { restaurant: string; item: string; qty: number }>();
+  for (const order of orders) {
+    const item = order.item.trim();
+    if (!item || !(order.qty > 0)) continue;
+    const key = `${compact(order.restaurant)}|${compact(item)}`;
+    const prev = merged.get(key);
+    if (prev) prev.qty += order.qty;
+    else merged.set(key, { restaurant: order.restaurant, item, qty: order.qty });
+  }
+  return [...merged.values()].map(({ restaurant, item, qty }) => {
+    const p = findRestaurant(profiles, restaurant);
+    return [p?.name ?? restaurant, item, qty, p?.phone ?? "", p?.address ?? "", p?.zip ?? "", p?.note ?? "", "", ""];
+  });
+}
+
+/** 택배 양식 엑셀. 우편번호·전화번호는 글자로 넣어 앞자리 0이 남게 합니다. */
+export function buildShippingWorkbook(
+  orders: readonly ShippingOrder[],
+  profiles: readonly RestaurantProfile[],
+): XLSX.WorkBook {
+  const aoa: (string | number)[][] = [[...SHIPPING_HEADERS], ...buildShippingRows(orders, profiles)];
+  const sheet = XLSX.utils.aoa_to_sheet(aoa);
+  for (let r = 1; r < aoa.length; r++) {
+    for (const c of [3, 5]) {
+      const cell = sheet[XLSX.utils.encode_cell({ r, c })];
+      if (cell) {
+        cell.t = "s";
+        cell.v = String(cell.v);
+        cell.z = "@";
+      }
+    }
+  }
+  sheet["!cols"] = [14, 22, 8, 15, 50, 9, 24, 10, 14].map((wch) => ({ wch }));
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, sheet, "Sheet1");
+  return book;
+}
+
+export function shippingFileName(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `식당_택배양식_${y}${m}${d}.xlsx`;
+}
+
+/** 머리글 이름으로 칸을 찾습니다. 구글 시트 "가게리스트"와 대한 양식 머리글을 모두 받습니다. */
+const IMPORT_COLUMNS: Record<keyof RestaurantProfile, string[]> = {
+  name: ["받는분성명", "식당", "식당이름", "상호"],
+  phone: ["받는분전화번호", "전화번호", "연락처"],
+  address: ["받는분주소(전체,분할)", "받는분주소", "주소"],
+  zip: ["받는분우편번호", "우편번호"],
+  note: ["주의사항", "배송메세지1"],
+  depositor: ["입금자명", "입금자"],
+};
+
+/** 엑셀 시트 한 장(첫 줄이 머리글)에서 식당 목록을 읽습니다. 머리글을 못 찾으면 빈 배열입니다. */
+export function profilesFromMatrix(matrix: unknown[][]): RestaurantProfile[] {
+  const headerIdx = matrix.findIndex((row) =>
+    (row ?? []).some((cell) => IMPORT_COLUMNS.name.includes(compact(cell))),
+  );
+  if (headerIdx < 0) return [];
+  const header = (matrix[headerIdx] ?? []).map(compact);
+  const col = Object.fromEntries(
+    (Object.keys(IMPORT_COLUMNS) as (keyof RestaurantProfile)[]).map((field) => [
+      field,
+      header.findIndex((h) => IMPORT_COLUMNS[field].includes(h)),
+    ]),
+  ) as Record<keyof RestaurantProfile, number>;
+  const pick = (row: unknown[], field: keyof RestaurantProfile) =>
+    col[field] >= 0 ? row[col[field]] : "";
+  return cleanRestaurantProfiles(
+    matrix.slice(headerIdx + 1).map((row) => ({
+      name: pick(row ?? [], "name"),
+      phone: pick(row ?? [], "phone"),
+      address: pick(row ?? [], "address"),
+      zip: pick(row ?? [], "zip"),
+      note: pick(row ?? [], "note"),
+      depositor: pick(row ?? [], "depositor"),
+    })),
+  );
+}
+
+/** 엑셀 파일에서 식당 목록을 읽습니다. 식당 이름 머리글이 있는 첫 시트를 씁니다. */
+export function profilesFromWorkbook(bytes: ArrayBuffer): RestaurantProfile[] {
+  const book = XLSX.read(bytes, { type: "array" });
+  for (const name of book.SheetNames) {
+    const matrix = XLSX.utils.sheet_to_json<unknown[]>(book.Sheets[name], {
+      header: 1,
+      raw: false,
+      defval: "",
+    });
+    const profiles = profilesFromMatrix(matrix);
+    if (profiles.length) return profiles;
+  }
+  return [];
+}
+
+/** 불러온 목록을 기존 목록에 합칩니다. 같은 이름이면 불러온 값 중 비어 있지 않은 칸만 덮어씁니다. */
+export function mergeProfiles(
+  current: readonly RestaurantProfile[],
+  incoming: readonly RestaurantProfile[],
+): RestaurantProfile[] {
+  const out = current.map((p) => ({ ...p }));
+  for (const next of incoming) {
+    const existing = out.find((p) => compact(p.name) === compact(next.name));
+    if (!existing) {
+      out.push({ ...next });
+      continue;
+    }
+    for (const field of ["phone", "address", "zip", "note", "depositor"] as const) {
+      if (next[field]) existing[field] = next[field];
+    }
+  }
+  return out;
+}

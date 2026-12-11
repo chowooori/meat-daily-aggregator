@@ -3,11 +3,20 @@ import {
   cleanWatchBusinesses,
   type WatchBusiness,
 } from "@/lib/aggregator/watchBusinesses";
+import {
+  cleanRestaurantProfiles,
+  type RestaurantProfile,
+} from "@/lib/restaurants/shipping";
 
 const BATCH_SIZE = 200;
 
 /** watch: 확인 업체 주문(안내 문구용, 주소 없음). */
-export type ProductionRowKind = "pack" | "group_kg" | "watch" | "watch_business";
+export type ProductionRowKind =
+  | "pack"
+  | "group_kg"
+  | "watch"
+  | "watch_business"
+  | "restaurant_profile";
 
 export interface ProductionRowRecord {
   row_no: number;
@@ -446,6 +455,114 @@ export async function postWatchBusinesses(
     const body = await response.json();
     if (!response.ok || !body.ok) return { ok: false, error: body.error || "저장하지 못했습니다." };
     return { ok: true, businesses: body.businesses as WatchBusiness[] };
+  } catch {
+    return { ok: false, error: "저장하지 못했습니다." };
+  }
+}
+
+/** 식당 송장용 거래처 목록도 날짜와 상관없는 설정이라, 날짜 1900-01-01·차수 -8 묶음으로 저장합니다. 최신 저장분이 현재 목록입니다. */
+export const RESTAURANT_SETTINGS_ROUND = -8;
+
+export async function loadRestaurantProfiles(
+  supabase: SupabaseClient,
+): Promise<{ ok: true; restaurants: RestaurantProfile[] } | { ok: false; error: string }> {
+  const { data: jobs, error: jobError } = await supabase
+    .from("production_jobs")
+    .select("id")
+    .eq("report_date", WATCH_SETTINGS_DATE)
+    .contains("rounds", [RESTAURANT_SETTINGS_ROUND])
+    .in("status", ["ok"])
+    .order("id", { ascending: false })
+    .limit(1);
+  if (jobError) return { ok: false, error: jobError.message };
+  const latest = ((jobs ?? []) as { id: number }[])[0];
+  if (!latest) return { ok: true, restaurants: [] };
+
+  const { data: rows, error: rowError } = await supabase
+    .from("production_rows")
+    .select("payload")
+    .eq("job_id", latest.id)
+    .order("row_no", { ascending: true });
+  if (rowError) return { ok: false, error: rowError.message };
+  return {
+    ok: true,
+    restaurants: cleanRestaurantProfiles(
+      ((rows ?? []) as { payload: Record<string, unknown> | null }[]).map((row) => ({
+        name: row.payload?.["식당"],
+        phone: row.payload?.["전화번호"],
+        address: row.payload?.["주소"],
+        zip: row.payload?.["우편번호"],
+        note: row.payload?.["주의사항"],
+        depositor: row.payload?.["입금자명"],
+      })),
+    ),
+  };
+}
+
+export async function saveRestaurantProfiles(
+  supabase: SupabaseClient,
+  input: unknown,
+): Promise<SaveProductionResult & { restaurants?: RestaurantProfile[] }> {
+  const restaurants = cleanRestaurantProfiles(input);
+  const saved = await insertProductionJob(supabase, {
+    reportDate: new Date(1900, 0, 1),
+    sourceFiles: [],
+    rounds: [RESTAURANT_SETTINGS_ROUND],
+    skuCount: restaurants.length,
+    packCount: 0,
+    unmatchedCount: 0,
+    status: "ok",
+    message: `식당 송장 거래처 ${restaurants.length}곳`,
+    rows: restaurants.map((r, idx) => ({
+      row_no: idx + 1,
+      kind: "restaurant_profile",
+      product: r.name,
+      category: null,
+      size_label: null,
+      size_g: null,
+      unit: "곳",
+      round_1: null,
+      round_2: null,
+      round_3: null,
+      qty_total: null,
+      payload: {
+        식당: r.name,
+        전화번호: r.phone,
+        주소: r.address,
+        우편번호: r.zip,
+        주의사항: r.note,
+        입금자명: r.depositor,
+      },
+    })),
+  });
+  return saved.ok ? { ...saved, restaurants } : saved;
+}
+
+export async function fetchRestaurantProfiles(): Promise<
+  { ok: true; restaurants: RestaurantProfile[] } | { ok: false; error: string }
+> {
+  try {
+    const response = await fetch("/api/restaurant-profiles");
+    const body = await response.json();
+    if (!response.ok || !body.ok) return { ok: false, error: body.error || "불러오지 못했습니다." };
+    return { ok: true, restaurants: body.restaurants as RestaurantProfile[] };
+  } catch {
+    return { ok: false, error: "불러오지 못했습니다." };
+  }
+}
+
+export async function postRestaurantProfiles(
+  restaurants: RestaurantProfile[],
+): Promise<{ ok: true; restaurants: RestaurantProfile[] } | { ok: false; error: string }> {
+  try {
+    const response = await fetch("/api/restaurant-profiles", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ restaurants }),
+    });
+    const body = await response.json();
+    if (!response.ok || !body.ok) return { ok: false, error: body.error || "저장하지 못했습니다." };
+    return { ok: true, restaurants: body.restaurants as RestaurantProfile[] };
   } catch {
     return { ok: false, error: "저장하지 못했습니다." };
   }
