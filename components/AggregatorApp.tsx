@@ -1064,7 +1064,7 @@ export function AggregatorApp() {
         </>
       )}
 
-      {view === "shipping" && <RestaurantShipping reportDateStr={reportDateStr} />}
+      {view === "shipping" && <RestaurantShipping reportDateStr={reportDateStr} onPickDate={requestDateChange} />}
 
       {view === "settings" && (
         <WatchBusinessManager businesses={watchBusinesses} onSaved={setWatchBusinesses} />

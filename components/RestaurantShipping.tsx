@@ -13,23 +13,23 @@ import {
   type RestaurantProfile,
   type ShippingOrder,
 } from "@/lib/restaurants/shipping";
-import { fetchRestaurantProfiles, postRestaurantProfiles } from "@/lib/supabase/saveProduction";
+import {
+  fetchRestaurantProfiles,
+  fetchShippingDates,
+  fetchShippingOrders,
+  postRestaurantProfiles,
+  postShippingOrders,
+} from "@/lib/supabase/saveProduction";
 
 const EMPTY: RestaurantProfile = { name: "", phone: "", address: "", zip: "", note: "", depositor: "" };
-const ordersKey = (date: string) => `restaurant-shipping-orders:${date}`;
-
-function readOrders(date: string): ShippingOrder[] {
-  try {
-    const raw = window.localStorage.getItem(ordersKey(date));
-    const parsed = raw ? (JSON.parse(raw) as ShippingOrder[]) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
 /** 식당 송장 탭: 그날 오더를 받아 택배 양식 엑셀로 내려받고, 거래처 식당 정보를 관리합니다. */
-export function RestaurantShipping({ reportDateStr }: { reportDateStr: string }) {
+export function RestaurantShipping({
+  reportDateStr,
+  onPickDate,
+}: {
+  reportDateStr: string;
+  onPickDate: (date: string) => void;
+}) {
   const [restaurants, setRestaurants] = useState<RestaurantProfile[]>([]);
   const [loadError, setLoadError] = useState("");
   const [loaded, setLoaded] = useState(false);
@@ -51,7 +51,7 @@ export function RestaurantShipping({ reportDateStr }: { reportDateStr: string })
 
   return (
     <>
-      <OrderBoard reportDateStr={reportDateStr} restaurants={draft ?? restaurants} />
+      <OrderBoard reportDateStr={reportDateStr} restaurants={draft ?? restaurants} onPickDate={onPickDate} />
       <RestaurantManager
         restaurants={restaurants}
         draft={draft}
@@ -67,37 +67,128 @@ export function RestaurantShipping({ reportDateStr }: { reportDateStr: string })
   );
 }
 
+type SaveState = { tone: "ok" | "busy" | "error"; text: string };
+
+function hhmm(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? ""
+    : `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function newId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
 function OrderBoard({
   reportDateStr,
   restaurants,
+  onPickDate,
 }: {
   reportDateStr: string;
   restaurants: RestaurantProfile[];
+  onPickDate: (date: string) => void;
 }) {
   const [orders, setOrders] = useState<ShippingOrder[]>([]);
-  const [storedDate, setStoredDate] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saveState, setSaveState] = useState<SaveState>({ tone: "ok", text: "" });
+  const [dates, setDates] = useState<Array<{ date: string; lines: number }>>([]);
   const [restaurant, setRestaurant] = useState("");
   const [item, setItem] = useState("");
   const [qty, setQty] = useState("1");
   const [editingId, setEditingId] = useState<string | null>(null);
 
-  // 오더는 날짜별로 이 브라우저에 남겨 둡니다. 새로고침해도 사라지지 않습니다.
-  // 날짜가 바뀌면 그 날짜의 오더를 읽어 옵니다(렌더 중 상태 맞추기).
-  if (storedDate !== reportDateStr) {
-    setStoredDate(reportDateStr);
-    setOrders(readOrders(reportDateStr));
-  }
+  // 서버에 저장된 최신 상태. 저장은 한 번에 하나씩 차례로 보냅니다.
+  const server = useRef<{ date: string; orders: ShippingOrder[]; jobId: number | null }>({
+    date: reportDateStr,
+    orders: [],
+    jobId: null,
+  });
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const pending = useRef(0);
 
+  const refreshDates = () => {
+    void fetchShippingDates().then((list) => {
+      if (list) setDates(list);
+    });
+  };
+
+  /** 서버에서 그 날짜 오더를 다시 읽습니다. 저장 중이면 저장 결과가 우선이라 건너뜁니다. */
+  const load = (date: string) => {
+    void fetchShippingOrders(date).then((res) => {
+      if (server.current.date !== date || pending.current > 0) return;
+      setLoading(false);
+      if (!res.ok) {
+        setSaveState({ tone: "error", text: `불러오지 못했습니다. ${res.error}` });
+        return;
+      }
+      server.current = { date, orders: res.orders, jobId: res.jobId };
+      setOrders(res.orders);
+      setSaveState({ tone: "ok", text: res.savedAt ? `${hhmm(res.savedAt)} 저장본` : "" });
+    });
+  };
+
+  // 날짜가 바뀌면 화면을 비우고(렌더 중 상태 맞추기) 그 날짜 오더를 서버에서 불러옵니다.
+  const [shownDate, setShownDate] = useState(reportDateStr);
+  if (shownDate !== reportDateStr) {
+    setShownDate(reportDateStr);
+    setOrders([]);
+    setLoading(true);
+    setSaveState({ tone: "ok", text: "" });
+    setEditingId(null);
+  }
   useEffect(() => {
-    if (storedDate !== reportDateStr) return;
-    if (orders.length) window.localStorage.setItem(ordersKey(reportDateStr), JSON.stringify(orders));
-    else window.localStorage.removeItem(ordersKey(reportDateStr));
-  }, [orders, storedDate, reportDateStr]);
+    server.current = { date: reportDateStr, orders: [], jobId: null };
+    load(reportDateStr);
+    refreshDates();
+    // 다른 PC에서 고친 내용을 보려고, 이 창으로 돌아올 때마다 다시 불러옵니다.
+    const onFocus = () => load(reportDateStr);
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [reportDateStr]);
+
+  /** 오더를 바꾸고 바로 저장합니다. 다른 PC가 먼저 저장했으면 그 최신 오더에 같은 변경을 다시 얹습니다. */
+  const change = (fn: (list: ShippingOrder[]) => ShippingOrder[]) => {
+    const date = reportDateStr;
+    setOrders((prev) => fn(prev));
+    pending.current += 1;
+    setSaveState({ tone: "busy", text: "저장 중…" });
+    queue.current = queue.current.then(async () => {
+      let base = server.current;
+      let merged = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const next = fn(base.orders);
+        const res = await postShippingOrders(date, next, base.jobId);
+        if (res.ok) {
+          server.current = { date, orders: res.orders, jobId: res.jobId };
+          pending.current -= 1;
+          if (pending.current === 0 && server.current.date === date) {
+            setOrders(res.orders);
+            setSaveState({
+              tone: "ok",
+              text: merged
+                ? `다른 PC에서 바뀐 내용과 합쳐 저장했습니다 (${hhmm(res.savedAt)})`
+                : `저장됨 ${hhmm(res.savedAt)}`,
+            });
+          }
+          refreshDates();
+          return;
+        }
+        if (!res.conflict) break;
+        base = { date, orders: res.orders, jobId: res.jobId };
+        merged = true;
+      }
+      pending.current -= 1;
+      setSaveState({ tone: "error", text: "저장하지 못했습니다. 새로고침 후 다시 넣어 주세요." });
+      if (pending.current === 0) load(date);
+    });
+  };
 
   const qtyNum = Number(qty);
   const qtyValid = Number.isInteger(qtyNum) && qtyNum > 0;
   const picked = findRestaurant(restaurants, restaurant);
-  const canAdd = restaurant.trim() !== "" && item.trim() !== "" && qtyValid;
+  const canAdd = restaurant.trim() !== "" && item.trim() !== "" && qtyValid && !loading;
 
   const reset = () => {
     setItem("");
@@ -108,12 +199,15 @@ function OrderBoard({
   const submit = () => {
     if (!canAdd) return;
     const next: ShippingOrder = {
-      id: editingId ?? `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: editingId ?? newId(),
       restaurant: picked?.name ?? restaurant.trim(),
       item: item.trim(),
       qty: qtyNum,
     };
-    setOrders((prev) => (editingId ? prev.map((o) => (o.id === editingId ? next : o)) : [...prev, next]));
+    // 고치던 줄이 그 사이 다른 PC에서 지워졌으면 새 줄로 넣습니다.
+    change((list) =>
+      list.some((o) => o.id === next.id) ? list.map((o) => (o.id === next.id ? next : o)) : [...list, next],
+    );
     reset();
   };
 
@@ -136,19 +230,33 @@ function OrderBoard({
 
   const listId = "shipping-restaurant-names";
   const itemListId = "shipping-item-presets";
+  const otherDates = dates.filter((d) => d.date !== reportDateStr).slice(0, 14);
 
   return (
     <section className="card" aria-labelledby="shipping-orders-title">
       <div className="sheet-head">
-        <h2 id="shipping-orders-title">오늘 식당 오더</h2>
+        <h2 id="shipping-orders-title">식당 오더</h2>
         <span className="caption">
-          {reportDateStr} · {orders.length}줄
+          {reportDateStr} · {loading ? "불러오는 중…" : `${orders.length}줄`}
         </span>
       </div>
       <p className="hint" style={{ margin: "8px 0 12px" }}>
-        식당을 고르고 품목·수량을 넣으면 등록해 둔 전화번호·주소·우편번호·주의사항이 송장에 자동으로
-        들어갑니다. 오더는 이 PC 브라우저에 날짜별로 남습니다.
+        위의 생산일자 기준으로 저장됩니다. 넣고 고치고 지울 때마다 바로 서버에 저장되어 다른 PC에서도
+        같은 오더가 보입니다. 등록해 둔 전화번호·주소·우편번호·주의사항은 송장에 자동으로 들어갑니다.
       </p>
+
+      {otherDates.length > 0 && (
+        <div className="chip-row" aria-label="오더가 있는 다른 날짜" style={{ margin: "0 0 12px" }}>
+          <span className="caption" style={{ alignSelf: "center" }}>
+            오더 있는 날짜
+          </span>
+          {otherDates.map((d) => (
+            <button key={d.date} type="button" className="chip" onClick={() => onPickDate(d.date)}>
+              {d.date.slice(5).replace("-", "/")} · {d.lines}줄
+            </button>
+          ))}
+        </div>
+      )}
 
       <form
         className="manual-form"
@@ -238,8 +346,10 @@ function OrderBoard({
         </p>
       )}
 
-      {orders.length ? (
-        <ul className="upload-list" aria-label="오늘 오더" style={{ marginTop: 12 }}>
+      {loading ? (
+        <p className="file-name">오더를 불러오는 중…</p>
+      ) : orders.length ? (
+        <ul className="upload-list" aria-label="오더 목록" style={{ marginTop: 12 }}>
           {orders.map((o) => {
             const p = findRestaurant(restaurants, o.restaurant);
             return (
@@ -263,7 +373,7 @@ function OrderBoard({
                   type="button"
                   className="link-button"
                   onClick={() => {
-                    setOrders((prev) => prev.filter((x) => x.id !== o.id));
+                    change((list) => list.filter((x) => x.id !== o.id));
                     if (editingId === o.id) reset();
                   }}
                 >
@@ -274,7 +384,7 @@ function OrderBoard({
           })}
         </ul>
       ) : (
-        <p className="file-name">아직 받은 오더가 없습니다.</p>
+        <p className="file-name">이 날짜에 받은 오더가 없습니다.</p>
       )}
 
       {problems.length > 0 && (
@@ -289,17 +399,24 @@ function OrderBoard({
           className="primary-button"
           style={{ marginTop: 0 }}
           onClick={download}
-          disabled={!orders.length}
+          disabled={!orders.length || saveState.tone === "busy"}
         >
           택배 양식 엑셀 내려받기
+        </button>
+        <button type="button" className="ghost-button" onClick={() => {
+            setLoading(true);
+            load(reportDateStr);
+          }} disabled={saveState.tone === "busy"}>
+          새로고침
         </button>
         {orders.length > 0 && (
           <button
             type="button"
             className="link-button"
             onClick={() => {
-              if (window.confirm(`${reportDateStr} 오더 ${orders.length}줄을 모두 지울까요?`)) {
-                setOrders([]);
+              if (window.confirm(`${reportDateStr} 오더 ${orders.length}줄을 모두 지울까요? 다른 PC에서도 지워집니다.`)) {
+                const ids = new Set(orders.map((o) => o.id));
+                change((list) => list.filter((o) => !ids.has(o.id)));
                 reset();
               }
             }}
@@ -307,6 +424,9 @@ function OrderBoard({
             오더 모두 지우기
           </button>
         )}
+        <span className={saveState.tone === "error" ? "status-error" : "caption"} aria-live="polite">
+          {saveState.text}
+        </span>
       </div>
     </section>
   );

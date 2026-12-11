@@ -23,6 +23,25 @@ export type ShippingOrder = {
   qty: number;
 };
 
+/** 저장 전에 오더를 정리합니다: 식당·품목이 비었거나 수량이 1~9999 정수가 아니면 뺍니다. */
+export function cleanShippingOrders(input: unknown): ShippingOrder[] {
+  if (!Array.isArray(input)) return [];
+  const out: ShippingOrder[] = [];
+  const ids = new Set<string>();
+  for (const raw of input.slice(0, 500)) {
+    const o = (raw ?? {}) as Partial<Record<keyof ShippingOrder, unknown>>;
+    const restaurant = text(o.restaurant, 50);
+    const item = text(o.item, 60);
+    const qty = Number(o.qty);
+    if (!restaurant || !item || !Number.isInteger(qty) || qty < 1 || qty > 9999) continue;
+    let id = text(o.id, 40) || `${out.length + 1}`;
+    while (ids.has(id)) id = `${id}-1`;
+    ids.add(id);
+    out.push({ id, restaurant, item, qty });
+  }
+  return out;
+}
+
 /** 자주 나가는 품목. 목록에 없으면 직접 적습니다. */
 export const ITEM_PRESETS: readonly string[] = [
   "육회 2kg",

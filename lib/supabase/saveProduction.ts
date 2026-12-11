@@ -5,7 +5,9 @@ import {
 } from "@/lib/aggregator/watchBusinesses";
 import {
   cleanRestaurantProfiles,
+  cleanShippingOrders,
   type RestaurantProfile,
+  type ShippingOrder,
 } from "@/lib/restaurants/shipping";
 
 const BATCH_SIZE = 200;
@@ -16,7 +18,8 @@ export type ProductionRowKind =
   | "group_kg"
   | "watch"
   | "watch_business"
-  | "restaurant_profile";
+  | "restaurant_profile"
+  | "shipping_order";
 
 export interface ProductionRowRecord {
   row_no: number;
@@ -239,6 +242,8 @@ export async function loadProductionDay(
   const latest = new Map<number, JobRecord>();
   for (const job of (jobs ?? []) as JobRecord[]) {
     for (const round of job.rounds ?? []) {
+      // 식당 송장 오더는 생산 집계가 아니라 따로 불러옵니다.
+      if (round === SHIPPING_ORDER_ROUND) continue;
       if (!latest.has(round)) latest.set(round, job);
     }
   }
@@ -565,5 +570,184 @@ export async function postRestaurantProfiles(
     return { ok: true, restaurants: body.restaurants as RestaurantProfile[] };
   } catch {
     return { ok: false, error: "저장하지 못했습니다." };
+  }
+}
+
+/** 식당 송장 오더는 그 날짜에 차수 -7 묶음으로 저장합니다. 날짜마다 최신 저장분이 현재 오더입니다. */
+export const SHIPPING_ORDER_ROUND = -7;
+
+export type ShippingOrdersState = {
+  orders: ShippingOrder[];
+  /** 지금 오더를 담은 저장 묶음. 저장한 적이 없으면 null. */
+  jobId: number | null;
+  savedAt: string | null;
+};
+
+async function latestShippingJob(
+  supabase: SupabaseClient,
+  date: string,
+): Promise<{ ok: true; job: { id: number; created_at: string } | null } | { ok: false; error: string }> {
+  const { data, error } = await supabase
+    .from("production_jobs")
+    .select("id, created_at")
+    .eq("report_date", date)
+    .contains("rounds", [SHIPPING_ORDER_ROUND])
+    .in("status", ["ok"])
+    .order("id", { ascending: false })
+    .limit(1);
+  if (error) return { ok: false, error: error.message };
+  return { ok: true, job: ((data ?? []) as { id: number; created_at: string }[])[0] ?? null };
+}
+
+export async function loadShippingOrders(
+  supabase: SupabaseClient,
+  date: string,
+): Promise<({ ok: true } & ShippingOrdersState) | { ok: false; error: string }> {
+  const latest = await latestShippingJob(supabase, date);
+  if (!latest.ok) return latest;
+  if (!latest.job) return { ok: true, orders: [], jobId: null, savedAt: null };
+  const { data: rows, error } = await supabase
+    .from("production_rows")
+    .select("payload")
+    .eq("job_id", latest.job.id)
+    .order("row_no", { ascending: true });
+  if (error) return { ok: false, error: error.message };
+  return {
+    ok: true,
+    jobId: latest.job.id,
+    savedAt: latest.job.created_at,
+    orders: cleanShippingOrders(
+      ((rows ?? []) as { payload: Record<string, unknown> | null }[]).map((row) => ({
+        id: row.payload?.["id"],
+        restaurant: row.payload?.["식당"],
+        item: row.payload?.["품목"],
+        qty: row.payload?.["수량"],
+      })),
+    ),
+  };
+}
+
+/**
+ * 오더를 저장합니다. baseJobId가 지금 최신 저장분과 다르면(다른 PC가 먼저 저장) 저장하지 않고
+ * conflict와 함께 최신 오더를 돌려줍니다. 화면은 그 위에 자기 변경을 다시 얹어 저장합니다.
+ */
+export async function saveShippingOrders(
+  supabase: SupabaseClient,
+  date: string,
+  input: unknown,
+  baseJobId: number | null,
+): Promise<
+  | ({ ok: true } & ShippingOrdersState)
+  | ({ ok: false; conflict: true; error: string } & ShippingOrdersState)
+  | { ok: false; conflict?: false; error: string }
+> {
+  const latest = await latestShippingJob(supabase, date);
+  if (!latest.ok) return latest;
+  if ((latest.job?.id ?? null) !== baseJobId) {
+    const current = await loadShippingOrders(supabase, date);
+    if (!current.ok) return current;
+    return { ...current, ok: false, conflict: true, error: "다른 PC에서 먼저 저장했습니다." };
+  }
+  const orders = cleanShippingOrders(input);
+  const [y, m, d] = date.split("-").map(Number);
+  const saved = await insertProductionJob(supabase, {
+    reportDate: new Date(y, m - 1, d),
+    sourceFiles: [],
+    rounds: [SHIPPING_ORDER_ROUND],
+    skuCount: orders.length,
+    packCount: orders.reduce((sum, o) => sum + o.qty, 0),
+    unmatchedCount: 0,
+    status: "ok",
+    message: `식당 송장 오더 ${orders.length}줄`,
+    rows: orders.map((o, idx) => ({
+      row_no: idx + 1,
+      kind: "shipping_order",
+      product: o.restaurant,
+      category: o.item,
+      size_label: null,
+      size_g: null,
+      unit: "개",
+      round_1: null,
+      round_2: null,
+      round_3: null,
+      qty_total: o.qty,
+      payload: { id: o.id, 식당: o.restaurant, 품목: o.item, 수량: o.qty },
+    })),
+  });
+  if (!saved.ok || !saved.jobId) return { ok: false, error: saved.error ?? "저장하지 못했습니다." };
+  return { ok: true, orders, jobId: saved.jobId, savedAt: new Date().toISOString() };
+}
+
+/** 오더가 있는 날짜(최근 것부터). 날짜마다 최신 저장분의 줄 수입니다. 0줄인 날짜는 뺍니다. */
+export async function listShippingDates(
+  supabase: SupabaseClient,
+): Promise<{ ok: true; dates: Array<{ date: string; lines: number }> } | { ok: false; error: string }> {
+  const { data, error } = await supabase
+    .from("production_jobs")
+    .select("id, report_date, sku_count")
+    .contains("rounds", [SHIPPING_ORDER_ROUND])
+    .in("status", ["ok"])
+    .order("id", { ascending: false })
+    .limit(1000);
+  if (error) return { ok: false, error: error.message };
+  const seen = new Map<string, number>();
+  for (const job of (data ?? []) as { report_date: string; sku_count: number | null }[]) {
+    const date = String(job.report_date).slice(0, 10);
+    if (!seen.has(date)) seen.set(date, Number(job.sku_count) || 0);
+  }
+  return {
+    ok: true,
+    dates: [...seen.entries()]
+      .filter(([, lines]) => lines > 0)
+      .sort(([a], [b]) => b.localeCompare(a))
+      .map(([date, lines]) => ({ date, lines })),
+  };
+}
+
+export type ShippingSaveResult =
+  | ({ ok: true } & ShippingOrdersState)
+  | ({ ok: false; conflict: true; error: string } & ShippingOrdersState)
+  | { ok: false; conflict?: false; error: string };
+
+export async function fetchShippingOrders(
+  date: string,
+): Promise<({ ok: true } & ShippingOrdersState) | { ok: false; error: string }> {
+  try {
+    const response = await fetch(`/api/shipping-orders?date=${encodeURIComponent(date)}`, { cache: "no-store" });
+    const body = await response.json();
+    if (!response.ok || !body.ok) return { ok: false, error: body.error || "오더를 불러오지 못했습니다." };
+    return body;
+  } catch {
+    return { ok: false, error: "오더를 불러오지 못했습니다." };
+  }
+}
+
+export async function postShippingOrders(
+  date: string,
+  orders: ShippingOrder[],
+  baseJobId: number | null,
+): Promise<ShippingSaveResult> {
+  try {
+    const response = await fetch("/api/shipping-orders", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date, orders, baseJobId }),
+    });
+    const body = await response.json();
+    if (body?.conflict) return body as ShippingSaveResult;
+    if (!response.ok || !body.ok) return { ok: false, error: body.error || "저장하지 못했습니다." };
+    return body as ShippingSaveResult;
+  } catch {
+    return { ok: false, error: "저장하지 못했습니다. 인터넷 연결을 확인하세요." };
+  }
+}
+
+export async function fetchShippingDates(): Promise<Array<{ date: string; lines: number }> | null> {
+  try {
+    const response = await fetch("/api/shipping-orders?dates=1", { cache: "no-store" });
+    const body = await response.json();
+    return response.ok && body.ok ? body.dates : null;
+  } catch {
+    return null;
   }
 }
