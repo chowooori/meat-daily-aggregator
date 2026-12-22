@@ -1005,3 +1005,43 @@ table.worksheet td.num.zero {
   border-radius: 12px;
   background: var(--primary-soft);
 }
+
+.sheet-sync {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--line, #e3e3e3);
+}
+
+.sheet-sync ul {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+}
+
+.sheet-sync li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.9rem;
+}
+
+.sheet-sync .ghost-button {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.85rem;
+}
+
+.sheet-sync-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.sheet-sync .ghost-button.danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}

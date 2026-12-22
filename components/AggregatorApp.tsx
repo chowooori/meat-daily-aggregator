@@ -48,10 +48,14 @@ import {
   fetchRestaurantProfiles,
   fetchSavedRounds,
   fetchWatchBusinesses,
+  postSheetSync,
   saveProductionJob,
   type SavedRound,
+  type SheetSyncResult,
 } from "@/lib/supabase/saveProduction";
+import { ledgerRows, type LedgerRow } from "@/lib/sheets/salesLedger";
 import { DataTable } from "./DataTable";
+import { SheetSyncHistory } from "./SheetSyncHistory";
 import {
   FileDropMulti,
   ROUND_CHOICES,
@@ -91,7 +95,24 @@ type BatchResult = {
   errors: string[];
   /** 이번에 올린 파일에서 찾은 확인 업체 주문. */
   watch: WatchHit[];
+  /** 차수별 구글 시트에 붙일 매출장부 행(A~K열). */
+  ledger: Record<number, LedgerRow[]>;
+  /** 매출장부 열(주문고유번호~배송비금액)이 없어 시트에 넣지 않는 파일. */
+  ledgerSkipped: { round: number; file: string }[];
 };
+
+/** 시트에 넣은 결과를 한 줄로. */
+function sheetSyncText(result: SheetSyncResult): string {
+  if (!result.ok) {
+    if (result.code === "not_configured") return "구글 시트는 아직 연결 전이라 넣지 않았습니다.";
+    return `구글 시트에 넣지 못했습니다: ${result.error} 같은 차수를 다시 저장하면 다시 시도합니다.`;
+  }
+  const skipped = result.skipped ? ` 이미 넣은 ${result.skipped}줄은 건너뛰었습니다.` : "";
+  const main = result.added
+    ? `${result.created ? `구글 시트에 "${result.tab}" 탭을 새로 만들고 ` : `구글 시트 "${result.tab}" 탭에 `}${result.added}줄 넣었습니다.`
+    : "구글 시트에는 이미 다 들어가 있습니다.";
+  return [main + skipped, result.warning ?? ""].filter(Boolean).join(" ");
+}
 
 type SavedState = {
   date: string;
@@ -140,6 +161,8 @@ export function AggregatorApp() {
   const [saving, setSaving] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [saveNote, setSaveNote] = useState("");
+  /** 구글 시트에 넣은 뒤 기록 목록을 다시 불러오게 합니다. */
+  const [sheetHistoryKey, setSheetHistoryKey] = useState(0);
   const [ackUnmatched, setAckUnmatched] = useState(false);
   const [manualLines, setManualLines] = useState<ManualLine[]>([]);
   const [manualSaving, setManualSaving] = useState(false);
@@ -222,12 +245,19 @@ export function AggregatorApp() {
       const details: Record<number, DetailRow[]> = {};
       const watch: WatchHit[] = [];
       const errors: string[] = [];
+      const ledger: Record<number, LedgerRow[]> = {};
+      const ledgerSkipped: { round: number; file: string }[] = [];
 
       for (const { file, round: roundNo } of uploads) {
         try {
           const rows = await readOrdersMatrix(file);
           const { totals, detail, watch: fileWatch } = aggregateOrders(rows, watchBusinesses);
           watch.push(...fileWatch.map((hit) => ({ ...hit, round: roundNo })));
+          const sheet = ledgerRows(rows);
+          if (sheet.missing.length) {
+            ledgerSkipped.push({ round: roundNo, file: file.name });
+          }
+          ledger[roundNo] = [...(ledger[roundNo] || []), ...sheet.rows];
           if (batches[roundNo]) {
             batches[roundNo].merge(totals);
             details[roundNo] = [...(details[roundNo] || []), ...detail];
@@ -245,7 +275,7 @@ export function AggregatorApp() {
       }
 
       if (!cancelled) {
-        setResult({ batches, details, errors, watch });
+        setResult({ batches, details, errors, watch, ledger, ledgerSkipped });
         setActiveTab(0);
         setSaveNote("");
         setConfirmOverwrite(false);
@@ -543,6 +573,21 @@ export function AggregatorApp() {
       ? `${reportDate.getMonth() + 1}월 ${reportDate.getDate()}일 ${done.join("·")}차 집계를 저장했습니다.`
       : "";
     setSaveNote([doneText, failure].filter(Boolean).join(" "));
+
+    // 저장한 차수의 매출장부 행을 구글 시트에도 붙입니다(이미 넣은 주문은 서버가 건너뜀).
+    const sheetRows = done.flatMap((roundNo) => result.ledger[roundNo] ?? []);
+    const skippedFiles = result.ledgerSkipped.filter((s) => done.includes(s.round)).map((s) => s.file);
+    const skippedText = skippedFiles.length
+      ? `${skippedFiles.join(", ")}은(는) 매출장부 열이 없어 구글 시트에 넣지 않았습니다.`
+      : "";
+    if (sheetRows.length) {
+      setSaveNote((prev) => `${prev} 구글 시트에 넣는 중…`.trim());
+      const synced = await postSheetSync(reportDateStr, sheetRows);
+      setSaveNote([doneText, failure, sheetSyncText(synced), skippedText].filter(Boolean).join(" "));
+      setSheetHistoryKey((k) => k + 1);
+    } else if (skippedText) {
+      setSaveNote([doneText, failure, skippedText].filter(Boolean).join(" "));
+    }
   };
 
   const requestDateChange = (value: string) => {
@@ -793,6 +838,7 @@ export function AggregatorApp() {
             <p className="caption" aria-live="polite" style={{ marginTop: 8 }}>
               {saveNote}
             </p>
+            <SheetSyncHistory date={reportDateStr} reloadKey={sheetHistoryKey} />
           </section>
 
           <p className="caption" aria-live="polite">
