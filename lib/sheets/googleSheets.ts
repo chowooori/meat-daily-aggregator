@@ -1,6 +1,6 @@
 /** 서버 전용: 서비스 계정(로봇 계정)으로 구글 시트에 씁니다. */
 import { createSign } from "node:crypto";
-import type { SheetsApi, SheetTab } from "./salesLedger";
+import { SHEET_HEADER, type SheetsApi, type SheetTab } from "./salesLedger";
 
 export interface SheetsConfig {
   email: string;
@@ -62,10 +62,16 @@ function a1(title: string, range: string): string {
   return `'${title.replace(/'/g, "''")}'!${range}`;
 }
 
-export function googleSheetsApi(
-  cfg: SheetsConfig,
-  fetchImpl: typeof fetch = fetch,
-): SheetsApi & { formulas(title: string, range: string): Promise<unknown[][]> } {
+function columnLetter(n: number): string {
+  let out = "";
+  for (let x = n; x > 0; x = Math.floor((x - 1) / 26)) out = String.fromCharCode(65 + ((x - 1) % 26)) + out;
+  return out;
+}
+
+/** 기존 탭 머리줄 색(연보라). */
+const HEADER_BG = { red: 0.851, green: 0.824, blue: 0.914 };
+
+export function googleSheetsApi(cfg: SheetsConfig, fetchImpl: typeof fetch = fetch): SheetsApi {
   const base = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cfg.spreadsheetId)}`;
   let token: Promise<string> | null = null;
 
@@ -84,23 +90,19 @@ export function googleSheetsApi(
     return body;
   }
 
-  return {
+  const api: SheetsApi = {
     async tabs(): Promise<SheetTab[]> {
       const body = await call<{
-        sheets?: { properties?: { title?: string; sheetId?: number; gridProperties?: { rowCount?: number } } }[];
-      }>("?fields=sheets.properties(title,sheetId,gridProperties.rowCount)");
+        sheets?: {
+          properties?: { title?: string; sheetId?: number; index?: number; gridProperties?: { rowCount?: number } };
+        }[];
+      }>("?fields=sheets.properties(title,sheetId,index,gridProperties.rowCount)");
       return (body.sheets ?? []).map((s) => ({
         title: String(s.properties?.title ?? ""),
         sheetId: Number(s.properties?.sheetId ?? 0),
         rowCount: Number(s.properties?.gridProperties?.rowCount ?? 0),
+        index: Number(s.properties?.index ?? 0),
       }));
-    },
-    /** 진단용: 범위의 수식(값 아님). */
-    async formulas(title: string, range: string): Promise<unknown[][]> {
-      const body = await call<{ values?: unknown[][] }>(
-        `/values/${encodeURIComponent(a1(title, range))}?valueRenderOption=FORMULA`,
-      );
-      return body.values ?? [];
     },
     async lastRow(title) {
       const body = await call<{ values?: unknown[][] }>(
@@ -120,13 +122,64 @@ export function googleSheetsApi(
         }),
       });
     },
+    async addTab(title, index) {
+      const cols = SHEET_HEADER.length;
+      const rowCount = 1000;
+      const added = await call<{ replies?: { addSheet?: { properties?: { sheetId?: number; index?: number } } }[] }>(
+        ":batchUpdate",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            requests: [
+              {
+                addSheet: {
+                  properties: { title, index, gridProperties: { rowCount, columnCount: cols, frozenRowCount: 1 } },
+                },
+              },
+            ],
+          }),
+        },
+      );
+      const props = added.replies?.[0]?.addSheet?.properties;
+      const sheetId = Number(props?.sheetId ?? 0);
+      await api.write(title, 1, [[...SHEET_HEADER]]);
+      const headerRange = { sheetId, startRowIndex: 0, endRowIndex: 1, startColumnIndex: 0, endColumnIndex: cols };
+      await call(":batchUpdate", {
+        method: "POST",
+        body: JSON.stringify({
+          requests: [
+            {
+              repeatCell: {
+                range: headerRange,
+                cell: {
+                  userEnteredFormat: {
+                    backgroundColor: HEADER_BG,
+                    horizontalAlignment: "CENTER",
+                    textFormat: { bold: true },
+                  },
+                },
+                fields: "userEnteredFormat(backgroundColor,horizontalAlignment,textFormat.bold)",
+              },
+            },
+            {
+              setBasicFilter: {
+                filter: { range: { sheetId, startRowIndex: 0, startColumnIndex: 0, endColumnIndex: cols } },
+              },
+            },
+          ],
+        }),
+      });
+      return { title, sheetId, rowCount, index: Number(props?.index ?? index) };
+    },
     async write(title, startRow, values) {
       const endRow = startRow + values.length - 1;
-      // 붙여넣기와 같게 USER_ENTERED: 숫자는 숫자로, 날짜는 날짜로 들어갑니다.
-      await call(`/values/${encodeURIComponent(a1(title, `A${startRow}:K${endRow}`))}?valueInputOption=USER_ENTERED`, {
+      const lastCol = columnLetter(Math.max(...values.map((v) => v.length)));
+      // 붙여넣기와 같게 USER_ENTERED: 숫자는 숫자로, 날짜는 날짜로, =J+K는 수식으로 들어갑니다.
+      await call(`/values/${encodeURIComponent(a1(title, `A${startRow}:${lastCol}${endRow}`))}?valueInputOption=USER_ENTERED`, {
         method: "PUT",
         body: JSON.stringify({ majorDimension: "ROWS", values }),
       });
     },
   };
+  return api;
 }

@@ -830,8 +830,8 @@ export async function recordSheetSent(
 }
 
 export type SheetSyncResult =
-  | { ok: true; tab: string | null; added: number; skipped: number; warning?: string }
-  | { ok: false; code: "not_configured" | "no_tab" | "error"; error: string };
+  | { ok: true; tab: string | null; added: number; skipped: number; created?: boolean; warning?: string }
+  | { ok: false; code: "not_configured" | "error"; error: string };
 
 export async function postSheetSync(
   date: string,

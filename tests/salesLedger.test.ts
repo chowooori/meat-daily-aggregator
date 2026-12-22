@@ -30,10 +30,18 @@ function empRow(id: string, opt = "육회 1kg", qty = "1"): Record<string, strin
 }
 
 function fakeApi(tabs: SheetTab[], last: number) {
-  const calls: { added?: number; write?: { title: string; start: number; values: string[][] } } = {};
+  const calls: {
+    added?: number;
+    write?: { title: string; start: number; values: string[][] };
+    newTab?: { title: string; index: number };
+  } = {};
   const api: SheetsApi = {
     tabs: async () => tabs,
-    lastRow: async () => last,
+    lastRow: async () => (calls.newTab ? 1 : last),
+    addTab: async (title, index) => {
+      calls.newTab = { title, index };
+      return { title, sheetId: 99, rowCount: 1000, index };
+    },
     addRows: async (_id, count) => {
       calls.added = count;
     },
@@ -78,7 +86,10 @@ describe("탭과 중복", () => {
 });
 
 describe("appendLedger", () => {
-  const tabs = [{ title: "26년12월", sheetId: 7, rowCount: 3000 }];
+  const tabs = [
+    { title: "식당 알림 설정", sheetId: 1, rowCount: 3, index: 0 },
+    { title: "26년12월", sheetId: 7, rowCount: 3000, index: 1 },
+  ];
 
   it("A열 마지막 줄 다음부터 씁니다", async () => {
     const { api, calls } = fakeApi(tabs, 2490);
@@ -87,11 +98,13 @@ describe("appendLedger", () => {
     expect(result).toMatchObject({ ok: true, tab: "26년12월", added: 2, skipped: 0, startRow: 2491 });
     expect(calls.write?.start).toBe(2491);
     expect(calls.write?.values).toHaveLength(2);
+    expect(calls.write?.values[0]).toHaveLength(12);
+    expect(calls.write?.values[1][11]).toBe("=J2492+K2492");
     expect(calls.added).toBeUndefined();
   });
 
   it("줄이 모자라면 늘린 다음 씁니다", async () => {
-    const { api, calls } = fakeApi([{ ...tabs[0], rowCount: 2491 }], 2490);
+    const { api, calls } = fakeApi([{ ...tabs[1], rowCount: 2491 }], 2490);
     const { rows } = ledgerRows([empRow("1"), empRow("2"), empRow("3")]);
     await appendLedger(api, "2026-12-22", rows, []);
     expect(calls.added).toBe(2);
@@ -105,12 +118,13 @@ describe("appendLedger", () => {
     expect(calls.write).toBeUndefined();
   });
 
-  it("그달 탭이 없으면 알려주고 쓰지 않습니다", async () => {
+  it("그달 탭이 없으면 \"27년1월\" 탭을 지난달 탭 앞에 만들고 2행부터 씁니다", async () => {
     const { api, calls } = fakeApi(tabs, 10);
     const { rows } = ledgerRows([empRow("1")]);
     const result = await appendLedger(api, "2027-01-02", rows, []);
-    expect(result).toMatchObject({ ok: false, code: "no_tab" });
-    expect(calls.write).toBeUndefined();
+    expect(result).toMatchObject({ ok: true, tab: "27년1월", created: true, startRow: 2 });
+    expect(calls.newTab).toEqual({ title: "27년1월", index: 1 });
+    expect(calls.write?.values[0][11]).toBe("=J2+K2");
   });
 });
 

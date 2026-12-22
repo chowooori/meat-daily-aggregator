@@ -108,7 +108,7 @@ function sheetSyncText(result: SheetSyncResult): string {
   }
   const skipped = result.skipped ? ` 이미 넣은 ${result.skipped}줄은 건너뛰었습니다.` : "";
   const main = result.added
-    ? `구글 시트 "${result.tab}" 탭에 ${result.added}줄 넣었습니다.`
+    ? `${result.created ? `구글 시트에 "${result.tab}" 탭을 새로 만들고 ` : `구글 시트 "${result.tab}" 탭에 `}${result.added}줄 넣었습니다.`
     : "구글 시트에는 이미 다 들어가 있습니다.";
   return [main + skipped, result.warning ?? ""].filter(Boolean).join(" ");
 }

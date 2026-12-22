@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { googleSheetsApi, missingSheetsEnv, sheetsConfig } from "@/lib/sheets/googleSheets";
-import { appendLedger, cleanLedgerRows, findMonthTab, monthTabNames } from "@/lib/sheets/salesLedger";
+import { appendLedger, cleanLedgerRows, findMonthTab, newMonthTabName } from "@/lib/sheets/salesLedger";
 import { loadSheetSentIds, recordSheetSent } from "@/lib/supabase/saveProduction";
 import { getSupabaseServerClient, missingSupabaseEnv } from "@/lib/supabase/server";
 
@@ -21,15 +21,10 @@ export async function GET(request: Request) {
     const tabs = await api.tabs();
     const tab = findMonthTab(date, tabs.map((t) => t.title));
     if (!tab) {
-      return NextResponse.json({ ok: false, code: "no_tab", error: `"${monthTabNames(date)[0]}" 탭이 없습니다.` });
+      // 읽기 전용이라 여기서는 만들지 않습니다. 저장할 때 새로 만듭니다.
+      return NextResponse.json({ ok: true, tab: null, willCreate: newMonthTabName(date) });
     }
-    const lastRow = await api.lastRow(tab);
-    // 진단: 총 매출(L)·입금일(M) 열이 수식인지(머리줄, 2행, 마지막 줄, 그 아래 줄).
-    const probe = {
-      L1M1: await api.formulas(tab, "L1:M2"),
-      last: await api.formulas(tab, `L${lastRow}:M${lastRow + 1}`),
-    };
-    return NextResponse.json({ ok: true, tab, lastRow, probe });
+    return NextResponse.json({ ok: true, tab, lastRow: await api.lastRow(tab) });
   } catch (err) {
     return NextResponse.json(
       { ok: false, code: "error", error: err instanceof Error ? err.message : String(err) },
@@ -70,7 +65,7 @@ export async function POST(request: Request) {
   }
   const appended = await appendLedger(googleSheetsApi(cfg), date, rows, sent.ids);
   if (!appended.ok) {
-    return NextResponse.json(appended, { status: appended.code === "no_tab" ? 200 : 502 });
+    return NextResponse.json(appended, { status: 502 });
   }
   let warning: string | undefined;
   if (appended.added && appended.tab && appended.startRow) {
@@ -86,6 +81,7 @@ export async function POST(request: Request) {
     tab: appended.tab,
     added: appended.added,
     skipped: appended.skipped,
+    ...(appended.created ? { created: true } : {}),
     ...(warning ? { warning } : {}),
   });
 }

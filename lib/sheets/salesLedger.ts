@@ -19,6 +19,23 @@ export const LEDGER_COLUMNS = [
   "배송비금액",
 ] as const;
 
+/** 새 달 탭 머리줄(A~M). 기존 탭과 같은 이름입니다. */
+export const SHEET_HEADER = [
+  "플랫폼",
+  "결제일",
+  "주문번호",
+  "수취인명",
+  "주소",
+  "구매옵션",
+  "수량",
+  "추가구매옵션",
+  "추가구매옵션금액",
+  "결제금액",
+  "배송비 합계",
+  "총 매출",
+  "입금일",
+] as const;
+
 /** 중복 확인용. 시트에는 넣지 않습니다. */
 export const LEDGER_ID_COLUMN = "주문고유번호";
 
@@ -67,11 +84,27 @@ export function ledgerRows(rows: Record<string, ExcelValue>[]): {
   return { rows: out, missing: [] };
 }
 
-/** 생산일자 "2026-12-22" → 찾아볼 탭 이름들. 앞의 것이 지금 쓰는 이름입니다. */
+/** 생산일자 "2027-01-02" → 새로 만들 탭 이름 "27년1월". */
+export function newMonthTabName(date: string): string {
+  const [y, m] = date.split("-");
+  return `${y.slice(2)}년${Number(m)}월`;
+}
+
+/** 생산일자 → 찾아볼 탭 이름들(예전 이름 "26년10", "26년09월"도). */
 export function monthTabNames(date: string): string[] {
   const [y, m] = date.split("-");
   const yy = y.slice(2);
-  return [`${yy}년${m}월`, `${yy}년${m}`, `${yy}년${Number(m)}월`];
+  return [newMonthTabName(date), `${yy}년${m}월`, `${yy}년${m}`, `${yy}년${Number(m)}`];
+}
+
+function previousMonth(date: string): string {
+  const [y, m] = date.split("-").map(Number);
+  return m === 1 ? `${y - 1}-12-01` : `${y}-${String(m - 1).padStart(2, "0")}-01`;
+}
+
+/** 시트에 쓸 한 줄: A~K 매출장부 + L 총 매출 수식(기존 탭과 같은 =J+K). */
+export function sheetRowValues(values: string[], row: number): string[] {
+  return [...values, `=J${row}+K${row}`];
 }
 
 export function findMonthTab(date: string, titles: string[]): string | null {
@@ -112,6 +145,8 @@ export interface SheetTab {
   title: string;
   sheetId: number;
   rowCount: number;
+  /** 탭 순서(0부터). */
+  index: number;
 }
 
 /** 구글 시트에 하는 일만 모아둔 것. 테스트에서는 가짜로 바꿉니다. */
@@ -120,14 +155,26 @@ export interface SheetsApi {
   /** A열에서 값이 있는 마지막 줄 번호(1부터). 비었으면 0. */
   lastRow(title: string): Promise<number>;
   addRows(sheetId: number, count: number): Promise<void>;
+  /** A열부터 values를 씁니다(붙여넣기처럼 숫자·날짜·수식 해석). */
   write(title: string, startRow: number, values: string[][]): Promise<void>;
+  /** 머리줄(A~M)이 있는 새 탭을 index 자리에 만듭니다. */
+  addTab(title: string, index: number): Promise<SheetTab>;
 }
 
 export type AppendResult =
-  | { ok: true; tab: string | null; added: number; skipped: number; startRow: number | null; ids: string[] }
-  | { ok: false; code: "no_tab" | "error"; error: string };
+  | {
+      ok: true;
+      tab: string | null;
+      added: number;
+      skipped: number;
+      startRow: number | null;
+      ids: string[];
+      /** 이번에 새로 만든 탭이면 true. */
+      created?: boolean;
+    }
+  | { ok: false; code: "error"; error: string };
 
-/** 아직 안 보낸 행만 그달 탭 맨 아래(A열 기준)에 붙입니다. */
+/** 아직 안 보낸 행만 그달 탭 맨 아래(A열 기준)에 붙입니다. 그달 탭이 없으면 새로 만듭니다. */
 export async function appendLedger(
   api: SheetsApi,
   date: string,
@@ -139,20 +186,29 @@ export async function appendLedger(
   if (!fresh.length) return { ok: true, tab: null, added: 0, skipped, startRow: null, ids: [] };
   try {
     const tabs = await api.tabs();
-    const title = findMonthTab(date, tabs.map((t) => t.title));
-    const tab = tabs.find((t) => t.title === title);
-    if (!title || !tab) {
-      return {
-        ok: false,
-        code: "no_tab",
-        error: `"${monthTabNames(date)[0]}" 탭이 없습니다. 시트에서 탭을 먼저 만들어 주세요.`,
-      };
+    const found = findMonthTab(date, tabs.map((t) => t.title));
+    let tab = tabs.find((t) => t.title === found);
+    let created = false;
+    if (!tab) {
+      // 지난달 탭 바로 앞(왼쪽)에 둡니다. 지금 탭들이 최근 달부터 놓여 있어서입니다.
+      const prevTitle = findMonthTab(previousMonth(date), tabs.map((t) => t.title));
+      const prev = tabs.find((t) => t.title === prevTitle);
+      tab = await api.addTab(newMonthTabName(date), prev ? prev.index : 0);
+      created = true;
     }
-    const startRow = (await api.lastRow(title)) + 1;
+    const startRow = Math.max(await api.lastRow(tab.title), 1) + 1;
     const endRow = startRow + fresh.length - 1;
     if (endRow > tab.rowCount) await api.addRows(tab.sheetId, endRow - tab.rowCount);
-    await api.write(title, startRow, fresh.map((r) => r.values));
-    return { ok: true, tab: title, added: fresh.length, skipped, startRow, ids: fresh.map((r) => r.id) };
+    await api.write(tab.title, startRow, fresh.map((r, i) => sheetRowValues(r.values, startRow + i)));
+    return {
+      ok: true,
+      tab: tab.title,
+      added: fresh.length,
+      skipped,
+      startRow,
+      ids: fresh.map((r) => r.id),
+      ...(created ? { created } : {}),
+    };
   } catch (err) {
     return { ok: false, code: "error", error: err instanceof Error ? err.message : String(err) };
   }
