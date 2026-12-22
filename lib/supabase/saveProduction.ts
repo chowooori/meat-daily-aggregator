@@ -9,6 +9,7 @@ import {
   type RestaurantProfile,
   type ShippingOrder,
 } from "@/lib/restaurants/shipping";
+import type { LedgerRow } from "@/lib/sheets/salesLedger";
 
 const BATCH_SIZE = 200;
 
@@ -19,7 +20,8 @@ export type ProductionRowKind =
   | "watch"
   | "watch_business"
   | "restaurant_profile"
-  | "shipping_order";
+  | "shipping_order"
+  | "sheet_sync";
 
 export interface ProductionRowRecord {
   row_no: number;
@@ -243,7 +245,7 @@ export async function loadProductionDay(
   for (const job of (jobs ?? []) as JobRecord[]) {
     for (const round of job.rounds ?? []) {
       // 식당 송장 오더는 생산 집계가 아니라 따로 불러옵니다.
-      if (round === SHIPPING_ORDER_ROUND) continue;
+      if (round === SHIPPING_ORDER_ROUND || round === SHEET_SYNC_ROUND) continue;
       if (!latest.has(round)) latest.set(round, job);
     }
   }
@@ -758,5 +760,93 @@ export async function fetchShippingDates(): Promise<Array<{ date: string; lines:
     return response.ok && body.ok ? body.dates : null;
   } catch {
     return null;
+  }
+}
+
+/** 구글 시트에 보낸 기록(주문고유번호 목록). 생산 집계가 아닙니다. */
+export const SHEET_SYNC_ROUND = -6;
+
+/** 최근 시트에 보낸 주문고유번호. 같은 주문을 두 번 넣지 않으려고 씁니다. */
+export async function loadSheetSentIds(
+  supabase: SupabaseClient,
+): Promise<{ ok: true; ids: Set<string> } | { ok: false; error: string }> {
+  const { data: jobs, error } = await supabase
+    .from("production_jobs")
+    .select("id")
+    .contains("rounds", [SHEET_SYNC_ROUND])
+    .in("status", ["ok"])
+    .order("id", { ascending: false })
+    .limit(300);
+  if (error) return { ok: false, error: error.message };
+  const jobIds = ((jobs ?? []) as { id: number }[]).map((j) => j.id);
+  const ids = new Set<string>();
+  if (!jobIds.length) return { ok: true, ids };
+  const { data: rows, error: rowError } = await supabase
+    .from("production_rows")
+    .select("payload")
+    .in("job_id", jobIds)
+    .eq("kind", "sheet_sync");
+  if (rowError) return { ok: false, error: rowError.message };
+  for (const row of (rows ?? []) as { payload: Record<string, unknown> | null }[]) {
+    for (const id of String(row.payload?.["ids"] ?? "").split(",")) {
+      if (id.trim()) ids.add(id.trim());
+    }
+  }
+  return { ok: true, ids };
+}
+
+export async function recordSheetSent(
+  supabase: SupabaseClient,
+  date: string,
+  sent: { tab: string; startRow: number; ids: string[] },
+): Promise<SaveProductionResult> {
+  const [y, m, d] = date.split("-").map(Number);
+  return insertProductionJob(supabase, {
+    reportDate: new Date(y, m - 1, d),
+    sourceFiles: [],
+    rounds: [SHEET_SYNC_ROUND],
+    skuCount: sent.ids.length,
+    packCount: 0,
+    unmatchedCount: 0,
+    status: "ok",
+    message: `구글 시트 ${sent.tab} ${sent.startRow}행부터 ${sent.ids.length}줄`,
+    rows: [
+      {
+        row_no: 1,
+        kind: "sheet_sync",
+        product: null,
+        category: null,
+        size_label: null,
+        size_g: null,
+        unit: "줄",
+        round_1: null,
+        round_2: null,
+        round_3: null,
+        qty_total: sent.ids.length,
+        payload: { 탭: sent.tab, 시작행: sent.startRow, ids: sent.ids.join(",") },
+      },
+    ],
+  });
+}
+
+export type SheetSyncResult =
+  | { ok: true; tab: string | null; added: number; skipped: number; warning?: string }
+  | { ok: false; code: "not_configured" | "no_tab" | "error"; error: string };
+
+export async function postSheetSync(
+  date: string,
+  rows: LedgerRow[],
+): Promise<SheetSyncResult> {
+  try {
+    const response = await fetch("/api/sheet-sync", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ date, rows }),
+    });
+    const body = await response.json();
+    if (body && typeof body.ok === "boolean") return body as SheetSyncResult;
+    return { ok: false, code: "error", error: "응답을 읽지 못했습니다." };
+  } catch {
+    return { ok: false, code: "error", error: "인터넷 연결을 확인하세요." };
   }
 }
