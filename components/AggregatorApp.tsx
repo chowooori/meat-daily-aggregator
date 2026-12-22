@@ -55,6 +55,7 @@ import {
 } from "@/lib/supabase/saveProduction";
 import { ledgerRows, type LedgerRow } from "@/lib/sheets/salesLedger";
 import { DataTable } from "./DataTable";
+import { SheetSyncHistory } from "./SheetSyncHistory";
 import {
   FileDropMulti,
   ROUND_CHOICES,
@@ -160,6 +161,8 @@ export function AggregatorApp() {
   const [saving, setSaving] = useState(false);
   const [confirmOverwrite, setConfirmOverwrite] = useState(false);
   const [saveNote, setSaveNote] = useState("");
+  /** 구글 시트에 넣은 뒤 기록 목록을 다시 불러오게 합니다. */
+  const [sheetHistoryKey, setSheetHistoryKey] = useState(0);
   const [ackUnmatched, setAckUnmatched] = useState(false);
   const [manualLines, setManualLines] = useState<ManualLine[]>([]);
   const [manualSaving, setManualSaving] = useState(false);
@@ -581,6 +584,7 @@ export function AggregatorApp() {
       setSaveNote((prev) => `${prev} 구글 시트에 넣는 중…`.trim());
       const synced = await postSheetSync(reportDateStr, sheetRows);
       setSaveNote([doneText, failure, sheetSyncText(synced), skippedText].filter(Boolean).join(" "));
+      setSheetHistoryKey((k) => k + 1);
     } else if (skippedText) {
       setSaveNote([doneText, failure, skippedText].filter(Boolean).join(" "));
     }
@@ -834,6 +838,7 @@ export function AggregatorApp() {
             <p className="caption" aria-live="polite" style={{ marginTop: 8 }}>
               {saveNote}
             </p>
+            <SheetSyncHistory date={reportDateStr} reloadKey={sheetHistoryKey} />
           </section>
 
           <p className="caption" aria-live="polite">

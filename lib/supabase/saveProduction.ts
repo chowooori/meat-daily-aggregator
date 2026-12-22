@@ -9,7 +9,7 @@ import {
   type RestaurantProfile,
   type ShippingOrder,
 } from "@/lib/restaurants/shipping";
-import type { LedgerRow } from "@/lib/sheets/salesLedger";
+import type { LedgerRow, SheetSyncRecord } from "@/lib/sheets/salesLedger";
 
 const BATCH_SIZE = 200;
 
@@ -798,7 +798,7 @@ export async function loadSheetSentIds(
 export async function recordSheetSent(
   supabase: SupabaseClient,
   date: string,
-  sent: { tab: string; startRow: number; ids: string[] },
+  sent: { tab: string; startRow: number; ids: string[]; fingerprint: string },
 ): Promise<SaveProductionResult> {
   const [y, m, d] = date.split("-").map(Number);
   return insertProductionJob(supabase, {
@@ -823,10 +823,162 @@ export async function recordSheetSent(
         round_2: null,
         round_3: null,
         qty_total: sent.ids.length,
-        payload: { 탭: sent.tab, 시작행: sent.startRow, ids: sent.ids.join(",") },
+        payload: {
+          탭: sent.tab,
+          시작행: sent.startRow,
+          줄수: sent.ids.length,
+          지문: sent.fingerprint,
+          ids: sent.ids.join(","),
+        },
       },
     ],
   });
+}
+
+export interface SheetSyncEntry extends SheetSyncRecord {
+  id: number;
+  createdAt: string;
+}
+
+function syncEntry(job: { id: number; created_at: string }, payload: Record<string, unknown> | null): SheetSyncEntry | null {
+  const tab = String(payload?.["탭"] ?? "");
+  const startRow = Number(payload?.["시작행"]);
+  const count = Number(payload?.["줄수"]);
+  const fp = String(payload?.["지문"] ?? "");
+  // 되돌리기 전 기록(지문 없음)은 되돌릴 수 없어 목록에서 뺍니다.
+  if (!tab || !startRow || !count || !fp) return null;
+  return { id: job.id, createdAt: job.created_at, tab, startRow, count, fingerprint: fp };
+}
+
+/** 그 날짜에 시트에 넣은 묶음들(최근 것부터). 되돌린 것은 빠집니다. */
+export async function listSheetSyncs(
+  supabase: SupabaseClient,
+  date: string,
+): Promise<{ ok: true; syncs: SheetSyncEntry[] } | { ok: false; error: string }> {
+  const { data: jobs, error } = await supabase
+    .from("production_jobs")
+    .select("id, created_at")
+    .eq("report_date", date)
+    .contains("rounds", [SHEET_SYNC_ROUND])
+    .in("status", ["ok"])
+    .order("id", { ascending: false })
+    .limit(50);
+  if (error) return { ok: false, error: error.message };
+  const list = (jobs ?? []) as { id: number; created_at: string }[];
+  if (!list.length) return { ok: true, syncs: [] };
+  const { data: rows, error: rowError } = await supabase
+    .from("production_rows")
+    .select("job_id, payload")
+    .in("job_id", list.map((j) => j.id))
+    .eq("kind", "sheet_sync");
+  if (rowError) return { ok: false, error: rowError.message };
+  const byJob = new Map(
+    ((rows ?? []) as { job_id: number; payload: Record<string, unknown> | null }[]).map((r) => [r.job_id, r.payload]),
+  );
+  const syncs = list
+    .map((job) => syncEntry(job, byJob.get(job.id) ?? null))
+    .filter((e): e is SheetSyncEntry => e !== null);
+  return { ok: true, syncs };
+}
+
+export async function loadSheetSync(
+  supabase: SupabaseClient,
+  id: number,
+): Promise<{ ok: true; sync: SheetSyncEntry | null } | { ok: false; error: string }> {
+  const { data: jobs, error } = await supabase
+    .from("production_jobs")
+    .select("id, created_at, status, rounds")
+    .eq("id", id)
+    .limit(1);
+  if (error) return { ok: false, error: error.message };
+  const job = ((jobs ?? []) as { id: number; created_at: string; status: string; rounds: number[] }[])[0];
+  if (!job || job.status !== "ok" || !(job.rounds ?? []).includes(SHEET_SYNC_ROUND)) return { ok: true, sync: null };
+  const { data: rows, error: rowError } = await supabase
+    .from("production_rows")
+    .select("payload")
+    .eq("job_id", id)
+    .eq("kind", "sheet_sync")
+    .limit(1);
+  if (rowError) return { ok: false, error: rowError.message };
+  const payload = ((rows ?? []) as { payload: Record<string, unknown> | null }[])[0]?.payload ?? null;
+  return { ok: true, sync: syncEntry(job, payload) };
+}
+
+/** 되돌린 묶음은 "보냈다" 기록에서 빠져, 다시 저장하면 다시 들어갑니다. */
+export async function markSheetSyncUndone(
+  supabase: SupabaseClient,
+  id: number,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const { error } = await supabase
+    .from("production_jobs")
+    .update({ status: "undone", message: "구글 시트에서 되돌림" })
+    .eq("id", id);
+  return error ? { ok: false, error: error.message } : { ok: true };
+}
+
+/**
+ * 한 묶음을 지우면 같은 탭에서 그 아래 묶음들이 위로 올라옵니다. 기록의 시작행도 같이 올립니다.
+ * (최근 300묶음만 봅니다. 그보다 오래된 줄을 되돌릴 일은 없다고 봅니다.)
+ */
+export async function shiftLaterSheetSyncs(
+  supabase: SupabaseClient,
+  removed: { tab: string; startRow: number; count: number },
+): Promise<{ ok: true; shifted: number } | { ok: false; error: string }> {
+  const { data: jobs, error } = await supabase
+    .from("production_jobs")
+    .select("id")
+    .contains("rounds", [SHEET_SYNC_ROUND])
+    .in("status", ["ok"])
+    .order("id", { ascending: false })
+    .limit(300);
+  if (error) return { ok: false, error: error.message };
+  const jobIds = ((jobs ?? []) as { id: number }[]).map((j) => j.id);
+  if (!jobIds.length) return { ok: true, shifted: 0 };
+  const { data: rows, error: rowError } = await supabase
+    .from("production_rows")
+    .select("job_id, row_no, payload")
+    .in("job_id", jobIds)
+    .eq("kind", "sheet_sync");
+  if (rowError) return { ok: false, error: rowError.message };
+  let shifted = 0;
+  for (const row of (rows ?? []) as { job_id: number; row_no: number; payload: Record<string, string | number | null> | null }[]) {
+    const payload = row.payload ?? {};
+    const start = Number(payload["시작행"]);
+    if (payload["탭"] !== removed.tab || !(start > removed.startRow)) continue;
+    const { error: updateError } = await supabase
+      .from("production_rows")
+      .update({ payload: { ...payload, 시작행: start - removed.count } })
+      .eq("job_id", row.job_id)
+      .eq("row_no", row.row_no);
+    if (updateError) return { ok: false, error: updateError.message };
+    shifted++;
+  }
+  return { ok: true, shifted };
+}
+
+export async function fetchSheetSyncs(date: string): Promise<SheetSyncEntry[] | null> {
+  try {
+    const response = await fetch(`/api/sheet-sync?date=${encodeURIComponent(date)}&history=1`, { cache: "no-store" });
+    const body = await response.json();
+    return response.ok && body.ok ? (body.syncs as SheetSyncEntry[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function postSheetUndo(id: number): Promise<{ ok: true; removed: number; warning?: string } | { ok: false; error: string }> {
+  try {
+    const response = await fetch("/api/sheet-sync/undo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    });
+    const body = await response.json();
+    if (body && body.ok) return body;
+    return { ok: false, error: body?.error || "되돌리지 못했습니다." };
+  } catch {
+    return { ok: false, error: "되돌리지 못했습니다. 인터넷 연결을 확인하세요." };
+  }
 }
 
 export type SheetSyncResult =

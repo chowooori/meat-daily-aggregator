@@ -159,6 +159,67 @@ export interface SheetsApi {
   write(title: string, startRow: number, values: string[][]): Promise<void>;
   /** 머리줄(A~M)이 있는 새 탭을 index 자리에 만듭니다. */
   addTab(title: string, index: number): Promise<SheetTab>;
+  /** 화면에 보이는 값(서식 적용) 그대로 읽습니다. */
+  read(title: string, range: string): Promise<string[][]>;
+  /** startRow~endRow(1부터, 끝 포함) 줄을 지웁니다. 아래 줄은 위로 올라옵니다. */
+  deleteRows(sheetId: number, startRow: number, endRow: number): Promise<void>;
+}
+
+/**
+ * 넣은 줄들의 지문(A~K 화면 값). 이름·주소는 저장하지 않고 이 값만 남겨,
+ * 되돌릴 때 그 줄들이 그대로인지 확인합니다.
+ */
+export function fingerprint(rows: string[][]): string {
+  const width = LEDGER_COLUMNS.length;
+  const text = rows
+    .map((row) => Array.from({ length: width }, (_, i) => String(row[i] ?? "").trim()).join("\u0001"))
+    .join("\u0002");
+  // cyrb53: 짧고 충돌이 드문 문자열 해시(보안용 아님).
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const hash = (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+  return `${rows.length}:${hash}`;
+}
+
+/** 시트에 넣은 한 묶음의 기록. */
+export interface SheetSyncRecord {
+  tab: string;
+  startRow: number;
+  count: number;
+  fingerprint: string;
+}
+
+export type UndoResult =
+  | { ok: true; removed: number }
+  | { ok: false; code: "changed" | "error"; error: string };
+
+/** 넣었던 줄이 그대로면 시트에서 지웁니다. 바뀌었으면 건드리지 않습니다. */
+export async function undoLedger(api: SheetsApi, record: SheetSyncRecord): Promise<UndoResult> {
+  try {
+    const tab = (await api.tabs()).find((t) => t.title === record.tab);
+    if (!tab) return { ok: false, code: "changed", error: `"${record.tab}" 탭이 없습니다.` };
+    const endRow = record.startRow + record.count - 1;
+    const shown = await api.read(tab.title, `A${record.startRow}:K${endRow}`);
+    const padded = Array.from({ length: record.count }, (_, i) => shown[i] ?? []);
+    if (fingerprint(padded) !== record.fingerprint) {
+      return {
+        ok: false,
+        code: "changed",
+        error: `시트의 ${record.startRow}~${endRow}행이 넣었을 때와 달라서 지우지 않았습니다. 위에 줄을 넣거나 지웠다면 시트에서 직접 지워 주세요.`,
+      };
+    }
+    await api.deleteRows(tab.sheetId, record.startRow, endRow);
+    return { ok: true, removed: record.count };
+  } catch (err) {
+    return { ok: false, code: "error", error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 export type AppendResult =
@@ -169,6 +230,8 @@ export type AppendResult =
       skipped: number;
       startRow: number | null;
       ids: string[];
+      /** 넣은 직후 그 줄들의 지문. 되돌리기 확인용. */
+      fingerprint: string | null;
       /** 이번에 새로 만든 탭이면 true. */
       created?: boolean;
     }
@@ -183,7 +246,9 @@ export async function appendLedger(
 ): Promise<AppendResult> {
   const fresh = newLedgerRows(rows, sent);
   const skipped = rows.length - fresh.length;
-  if (!fresh.length) return { ok: true, tab: null, added: 0, skipped, startRow: null, ids: [] };
+  if (!fresh.length) {
+    return { ok: true, tab: null, added: 0, skipped, startRow: null, ids: [], fingerprint: null };
+  }
   try {
     const tabs = await api.tabs();
     const found = findMonthTab(date, tabs.map((t) => t.title));
@@ -200,6 +265,9 @@ export async function appendLedger(
     const endRow = startRow + fresh.length - 1;
     if (endRow > tab.rowCount) await api.addRows(tab.sheetId, endRow - tab.rowCount);
     await api.write(tab.title, startRow, fresh.map((r, i) => sheetRowValues(r.values, startRow + i)));
+    // 시트가 숫자·날짜를 바꿔 보여주므로, 넣은 뒤 화면 값으로 지문을 만듭니다.
+    // 읽기가 실패해도 이미 넣었으니 성공으로 두고, 되돌리기만 못 하게 둡니다.
+    const shown = await api.read(tab.title, `A${startRow}:K${endRow}`).catch(() => null);
     return {
       ok: true,
       tab: tab.title,
@@ -207,6 +275,7 @@ export async function appendLedger(
       skipped,
       startRow,
       ids: fresh.map((r) => r.id),
+      fingerprint: shown ? fingerprint(Array.from({ length: fresh.length }, (_, i) => shown[i] ?? [])) : null,
       ...(created ? { created } : {}),
     };
   } catch (err) {

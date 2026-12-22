@@ -3,6 +3,8 @@ import {
   appendLedger,
   cleanLedgerRows,
   findMonthTab,
+  fingerprint,
+  undoLedger,
   LEDGER_COLUMNS,
   ledgerRows,
   newLedgerRows,
@@ -34,7 +36,10 @@ function fakeApi(tabs: SheetTab[], last: number) {
     added?: number;
     write?: { title: string; start: number; values: string[][] };
     newTab?: { title: string; index: number };
+    deleted?: { sheetId: number; start: number; end: number };
   } = {};
+  /** 가짜 시트 화면: 줄 번호 → A~K 값. */
+  const grid = new Map<number, string[]>();
   const api: SheetsApi = {
     tabs: async () => tabs,
     lastRow: async () => (calls.newTab ? 1 : last),
@@ -47,9 +52,19 @@ function fakeApi(tabs: SheetTab[], last: number) {
     },
     write: async (title, start, values) => {
       calls.write = { title, start, values };
+      values.forEach((v, i) => grid.set(start + i, v.slice(0, 11)));
+    },
+    read: async (_title, range) => {
+      const [, a, b] = /A(\d+):K(\d+)/.exec(range)!;
+      const out: string[][] = [];
+      for (let r = Number(a); r <= Number(b); r++) out.push(grid.get(r) ?? []);
+      return out;
+    },
+    deleteRows: async (sheetId, start, end) => {
+      calls.deleted = { sheetId, start, end };
     },
   };
-  return { api, calls };
+  return { api, calls, grid };
 }
 
 describe("ledgerRows", () => {
@@ -134,5 +149,36 @@ describe("cleanLedgerRows", () => {
     expect(cleanLedgerRows([{ id: "1", values: ["a"] }])).toBeNull();
     const ok = cleanLedgerRows([{ id: " 1 ", values: Array(11).fill("") }]);
     expect(ok?.[0].id).toBe("1");
+  });
+});
+
+describe("되돌리기", () => {
+  const tabs = [{ title: "26년12월", sheetId: 7, rowCount: 3000, index: 0 }];
+
+  it("넣은 줄이 그대로면 그 줄만 지웁니다", async () => {
+    const { api, calls } = fakeApi(tabs, 2490);
+    const { rows } = ledgerRows([empRow("1"), empRow("2")]);
+    const sent = await appendLedger(api, "2026-12-22", rows, []);
+    if (!sent.ok || !sent.fingerprint || !sent.startRow) throw new Error("append failed");
+    const undone = await undoLedger(api, { tab: "26년12월", startRow: sent.startRow, count: 2, fingerprint: sent.fingerprint });
+    expect(undone).toEqual({ ok: true, removed: 2 });
+    expect(calls.deleted).toEqual({ sheetId: 7, start: 2491, end: 2492 });
+  });
+
+  it("그 사이 줄이 바뀌었으면 지우지 않습니다", async () => {
+    const { api, calls, grid } = fakeApi(tabs, 2490);
+    const { rows } = ledgerRows([empRow("1"), empRow("2")]);
+    const sent = await appendLedger(api, "2026-12-22", rows, []);
+    if (!sent.ok || !sent.fingerprint || !sent.startRow) throw new Error("append failed");
+    grid.set(2491, ["다른 줄"]);
+    const undone = await undoLedger(api, { tab: "26년12월", startRow: sent.startRow, count: 2, fingerprint: sent.fingerprint });
+    expect(undone).toMatchObject({ ok: false, code: "changed" });
+    expect(calls.deleted).toBeUndefined();
+  });
+
+  it("지문은 줄 수와 내용이 같을 때만 같습니다", () => {
+    expect(fingerprint([["a"], ["b"]])).toBe(fingerprint([["a", ""], ["b"]]));
+    expect(fingerprint([["a"], ["b"]])).not.toBe(fingerprint([["b"], ["a"]]));
+    expect(fingerprint([["a"]])).not.toBe(fingerprint([["a"], []]));
   });
 });

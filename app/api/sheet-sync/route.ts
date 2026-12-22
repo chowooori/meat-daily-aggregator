@@ -1,16 +1,26 @@
 import { NextResponse } from "next/server";
 import { googleSheetsApi, missingSheetsEnv, sheetsConfig } from "@/lib/sheets/googleSheets";
 import { appendLedger, cleanLedgerRows, findMonthTab, newMonthTabName } from "@/lib/sheets/salesLedger";
-import { loadSheetSentIds, recordSheetSent } from "@/lib/supabase/saveProduction";
+import { listSheetSyncs, loadSheetSentIds, recordSheetSent } from "@/lib/supabase/saveProduction";
 import { getSupabaseServerClient, missingSupabaseEnv } from "@/lib/supabase/server";
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
-/** 연결 확인(읽기만): ?date=YYYY-MM-DD 그달 탭이 있는지, A열 마지막 줄이 몇 번인지. */
+/**
+ * ?date=YYYY-MM-DD&history=1: 그 날짜에 시트에 넣은 묶음(되돌리기용).
+ * ?date=YYYY-MM-DD: 연결 확인(읽기만). 그달 탭이 있는지, A열 마지막 줄이 몇 번인지.
+ */
 export async function GET(request: Request) {
-  const date = new URL(request.url).searchParams.get("date") ?? "";
+  const params = new URL(request.url).searchParams;
+  const date = params.get("date") ?? "";
   if (!DATE.test(date)) {
     return NextResponse.json({ ok: false, code: "error", error: "날짜가 없습니다." }, { status: 400 });
+  }
+  if (params.get("history")) {
+    const supabase = getSupabaseServerClient();
+    if (!supabase) return NextResponse.json({ ok: false, error: "서버 환경변수가 없습니다." }, { status: 500 });
+    const listed = await listSheetSyncs(supabase, date);
+    return NextResponse.json(listed, { status: listed.ok ? 200 : 500 });
   }
   const cfg = sheetsConfig();
   if (!cfg) {
@@ -73,6 +83,7 @@ export async function POST(request: Request) {
       tab: appended.tab,
       startRow: appended.startRow,
       ids: appended.ids,
+      fingerprint: appended.fingerprint ?? "",
     });
     if (!recorded.ok) warning = "시트에는 넣었지만 보낸 기록을 남기지 못했습니다. 같은 파일을 다시 저장하면 두 번 들어갈 수 있습니다.";
   }

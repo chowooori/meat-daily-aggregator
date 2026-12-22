@@ -171,6 +171,26 @@ export function googleSheetsApi(cfg: SheetsConfig, fetchImpl: typeof fetch = fet
       });
       return { title, sheetId, rowCount, index: Number(props?.index ?? index) };
     },
+    async read(title, range) {
+      const body = await call<{ values?: unknown[][] }>(
+        `/values/${encodeURIComponent(a1(title, range))}?valueRenderOption=FORMATTED_VALUE`,
+      );
+      return (body.values ?? []).map((row) => row.map((v) => String(v ?? "")));
+    },
+    async deleteRows(sheetId, startRow, endRow) {
+      await call(":batchUpdate", {
+        method: "POST",
+        body: JSON.stringify({
+          requests: [
+            {
+              deleteDimension: {
+                range: { sheetId, dimension: "ROWS", startIndex: startRow - 1, endIndex: endRow },
+              },
+            },
+          ],
+        }),
+      });
+    },
     async write(title, startRow, values) {
       const endRow = startRow + values.length - 1;
       const lastCol = columnLetter(Math.max(...values.map((v) => v.length)));
