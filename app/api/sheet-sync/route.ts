@@ -23,7 +23,13 @@ export async function GET(request: Request) {
     if (!tab) {
       return NextResponse.json({ ok: false, code: "no_tab", error: `"${monthTabNames(date)[0]}" 탭이 없습니다.` });
     }
-    return NextResponse.json({ ok: true, tab, lastRow: await api.lastRow(tab) });
+    const lastRow = await api.lastRow(tab);
+    // 진단: 총 매출(L)·입금일(M) 열이 수식인지(머리줄, 2행, 마지막 줄, 그 아래 줄).
+    const probe = {
+      L1M1: await api.formulas(tab, "L1:M2"),
+      last: await api.formulas(tab, `L${lastRow}:M${lastRow + 1}`),
+    };
+    return NextResponse.json({ ok: true, tab, lastRow, probe });
   } catch (err) {
     return NextResponse.json(
       { ok: false, code: "error", error: err instanceof Error ? err.message : String(err) },

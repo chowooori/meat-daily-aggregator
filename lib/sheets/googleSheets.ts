@@ -62,7 +62,10 @@ function a1(title: string, range: string): string {
   return `'${title.replace(/'/g, "''")}'!${range}`;
 }
 
-export function googleSheetsApi(cfg: SheetsConfig, fetchImpl: typeof fetch = fetch): SheetsApi {
+export function googleSheetsApi(
+  cfg: SheetsConfig,
+  fetchImpl: typeof fetch = fetch,
+): SheetsApi & { formulas(title: string, range: string): Promise<unknown[][]> } {
   const base = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(cfg.spreadsheetId)}`;
   let token: Promise<string> | null = null;
 
@@ -91,6 +94,13 @@ export function googleSheetsApi(cfg: SheetsConfig, fetchImpl: typeof fetch = fet
         sheetId: Number(s.properties?.sheetId ?? 0),
         rowCount: Number(s.properties?.gridProperties?.rowCount ?? 0),
       }));
+    },
+    /** 진단용: 범위의 수식(값 아님). */
+    async formulas(title: string, range: string): Promise<unknown[][]> {
+      const body = await call<{ values?: unknown[][] }>(
+        `/values/${encodeURIComponent(a1(title, range))}?valueRenderOption=FORMULA`,
+      );
+      return body.values ?? [];
     },
     async lastRow(title) {
       const body = await call<{ values?: unknown[][] }>(
