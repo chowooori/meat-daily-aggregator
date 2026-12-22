@@ -1,10 +1,36 @@
 import { NextResponse } from "next/server";
-import { googleSheetsApi, sheetsConfig } from "@/lib/sheets/googleSheets";
-import { appendLedger, cleanLedgerRows } from "@/lib/sheets/salesLedger";
+import { googleSheetsApi, missingSheetsEnv, sheetsConfig } from "@/lib/sheets/googleSheets";
+import { appendLedger, cleanLedgerRows, findMonthTab, monthTabNames } from "@/lib/sheets/salesLedger";
 import { loadSheetSentIds, recordSheetSent } from "@/lib/supabase/saveProduction";
 import { getSupabaseServerClient, missingSupabaseEnv } from "@/lib/supabase/server";
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** 연결 확인(읽기만): ?date=YYYY-MM-DD 그달 탭이 있는지, A열 마지막 줄이 몇 번인지. */
+export async function GET(request: Request) {
+  const date = new URL(request.url).searchParams.get("date") ?? "";
+  if (!DATE.test(date)) {
+    return NextResponse.json({ ok: false, code: "error", error: "날짜가 없습니다." }, { status: 400 });
+  }
+  const cfg = sheetsConfig();
+  if (!cfg) {
+    return NextResponse.json({ ok: false, code: "not_configured", missing: missingSheetsEnv() });
+  }
+  try {
+    const api = googleSheetsApi(cfg);
+    const tabs = await api.tabs();
+    const tab = findMonthTab(date, tabs.map((t) => t.title));
+    if (!tab) {
+      return NextResponse.json({ ok: false, code: "no_tab", error: `"${monthTabNames(date)[0]}" 탭이 없습니다.` });
+    }
+    return NextResponse.json({ ok: true, tab, lastRow: await api.lastRow(tab) });
+  } catch (err) {
+    return NextResponse.json(
+      { ok: false, code: "error", error: err instanceof Error ? err.message : String(err) },
+      { status: 502 },
+    );
+  }
+}
 
 /** 매출장부 행을 "온라인 매출" 그달 탭 맨 아래에 붙입니다. 이미 보낸 주문고유번호는 건너뜁니다. */
 export async function POST(request: Request) {
